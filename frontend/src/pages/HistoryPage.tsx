@@ -9,7 +9,7 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import { api } from "../api/client";
+import { api, METRICS_PATH } from "../api/client";
 import { BrandLogo } from "../components/BrandLogo";
 import type { SessionOverview, SessionSummary, SystemMetrics } from "../types";
 
@@ -234,7 +234,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
           paddingBottom: 28,
         }}
       >
-        {/* Platform Telemetry Summary Bar (Live /api/metrics) */}
+        {/* Platform Telemetry Summary Bar */}
         {metrics && (
           <div className="dj-surface-paper" style={{ padding: "14px 18px", display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
@@ -244,7 +244,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                   Platform Telemetry
                 </span>
                 <span className="dj-badge dj-badge-neutral" style={{ fontFamily: "var(--font-mono)", fontSize: "0.72rem" }}>
-                  GET /api/metrics
+                  GET {METRICS_PATH}
                 </span>
               </div>
               <button

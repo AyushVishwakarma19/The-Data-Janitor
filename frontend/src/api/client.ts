@@ -9,7 +9,13 @@ import type {
   WorkbookInspectResponse,
 } from "../types";
 
-const API_BASE = "/api";
+const RAW_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+export const API_BASE = RAW_BASE ? `${RAW_BASE}/api` : '/api';
+
+const METRICS_URL = `${API_BASE}/metrics`;
+// Keep the endpoint label compact in History and About, even with a remote backend.
+export const METRICS_PATH = METRICS_URL.slice(RAW_BASE.length);
+
 const inflightOverviewMap = new Map<string, Promise<SessionOverview>>();
 const inflightGridMap = new Map<string, Promise<GridQueryResponse>>();
 
@@ -34,7 +40,7 @@ export const api = {
   },
 
   metrics(): Promise<SystemMetrics> {
-    return fetchJson<SystemMetrics>(`${API_BASE}/metrics`);
+    return fetchJson<SystemMetrics>(METRICS_URL);
   },
 
   inspectWorkbook(file: File): Promise<WorkbookInspectResponse> {

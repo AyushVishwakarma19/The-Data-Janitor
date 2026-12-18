@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   UploadCloud,
 } from "lucide-react";
+import { METRICS_PATH } from "../api/client";
 import { BrandLogo } from "../components/BrandLogo";
 import type { HealthInfo } from "../types";
 
@@ -514,7 +515,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({ health, onGoToDashboard })
                 </div>
                 <div>
                   The <strong style={{ color: "var(--ink-primary)" }}>History</strong>{" "}
-                  telemetry bar reads <CodeTag>/api/metrics</CodeTag> for dataset counts,
+                  telemetry bar reads <CodeTag>{METRICS_PATH}</CodeTag> for dataset counts,
                   average quality gain, latency, token usage, fallback rate and safety blocks.
                   Expand Provider Breakdown to see provider counts.
                 </div>
