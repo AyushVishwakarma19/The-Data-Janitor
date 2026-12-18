@@ -1,0 +1,222 @@
+{
+  "generated_at": "2026-12-17T13:44:21.640536+00:00",
+  "aggregate": {
+    "total_datasets": 6,
+    "mean_quality_score_before": 83.93,
+    "mean_quality_score_after": 98.15,
+    "mean_quality_lift": 14.22,
+    "observed_value_preservation_rate_pct": 100.0,
+    "observed_value_mutation_rate_pct": 0.0,
+    "pandera_contract_pass_rate_pct": 100.0,
+    "masked_imputation_mae": 2.024,
+    "masked_imputation_rmse": 2.6101,
+    "mean_runtime_ms": 353.03,
+    "all_passed": true
+  },
+  "datasets": [
+    {
+      "benchmark": "1. HR Workforce Table",
+      "filename": "hr_workforce.csv",
+      "sheet_name": null,
+      "rows_before": 30,
+      "rows_after": 30,
+      "quality_score_before": 86.8,
+      "quality_score_after": 97.4,
+      "quality_lift": 10.6,
+      "observed_value_preservation_pct": 100.0,
+      "observed_value_mutations": 0,
+      "pandera_valid": true,
+      "pandera_checks_passed": 24,
+      "pandera_checks_total": 24,
+      "runtime_ms": 585.81,
+      "telemetry": {
+        "total_duration_ms": 585.81,
+        "llm_calls_count": 0,
+        "llm_total_latency_ms": 0.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "provider_attempts": [
+          "local_deterministic:fallback"
+        ],
+        "pass1_ops_planned": 11,
+        "pass2_reflection_ops_planned": 0,
+        "safety_gate_blocked_count": 0,
+        "pandera_checks_passed": 24,
+        "pandera_checks_total": 24
+      },
+      "notes": [
+        "Written words parsed (30, 60000), acronyms preserved (HR/IT), dummy contacts flagged"
+      ]
+    },
+    {
+      "benchmark": "2. Financial & Accounting Ledger",
+      "filename": "financial_ledger.csv",
+      "sheet_name": null,
+      "rows_before": 55,
+      "rows_after": 55,
+      "quality_score_before": 82.7,
+      "quality_score_after": 95.0,
+      "quality_lift": 12.3,
+      "observed_value_preservation_pct": 100.0,
+      "observed_value_mutations": 0,
+      "pandera_valid": true,
+      "pandera_checks_passed": 22,
+      "pandera_checks_total": 22,
+      "runtime_ms": 440.18,
+      "telemetry": {
+        "total_duration_ms": 440.18,
+        "llm_calls_count": 0,
+        "llm_total_latency_ms": 0.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "provider_attempts": [
+          "local_deterministic:fallback"
+        ],
+        "pass1_ops_planned": 7,
+        "pass2_reflection_ops_planned": 0,
+        "safety_gate_blocked_count": 0,
+        "pandera_checks_passed": 22,
+        "pandera_checks_total": 22
+      },
+      "notes": [
+        "Accounting parens & $2.5M parsed, #DIV/0! -> median imputed, mixed FX preserved"
+      ]
+    },
+    {
+      "benchmark": "3. E-Commerce & CRM Export",
+      "filename": "ecommerce_crm.csv",
+      "sheet_name": null,
+      "rows_before": 22,
+      "rows_after": 20,
+      "quality_score_before": 87.7,
+      "quality_score_after": 97.9,
+      "quality_lift": 10.2,
+      "observed_value_preservation_pct": 100.0,
+      "observed_value_mutations": 0,
+      "pandera_valid": true,
+      "pandera_checks_passed": 26,
+      "pandera_checks_total": 26,
+      "runtime_ms": 285.12,
+      "telemetry": {
+        "total_duration_ms": 285.12,
+        "llm_calls_count": 0,
+        "llm_total_latency_ms": 0.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "provider_attempts": [
+          "local_deterministic:fallback"
+        ],
+        "pass1_ops_planned": 6,
+        "pass2_reflection_ops_planned": 0,
+        "safety_gate_blocked_count": 0,
+        "pandera_checks_passed": 26,
+        "pandera_checks_total": 26
+      },
+      "notes": [
+        "cleanco+rapidfuzz unified vendors, 2 exact dups removed, ZIPs & date-order flags intact"
+      ]
+    },
+    {
+      "benchmark": "4. Warehouse & Inventory Ops",
+      "filename": "warehouse_ops.csv",
+      "sheet_name": null,
+      "rows_before": 24,
+      "rows_after": 24,
+      "quality_score_before": 90.0,
+      "quality_score_after": 100.0,
+      "quality_lift": 10.0,
+      "observed_value_preservation_pct": 100.0,
+      "observed_value_mutations": 0,
+      "pandera_valid": true,
+      "pandera_checks_passed": 16,
+      "pandera_checks_total": 16,
+      "runtime_ms": 207.66,
+      "telemetry": {
+        "total_duration_ms": 207.66,
+        "llm_calls_count": 0,
+        "llm_total_latency_ms": 0.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "provider_attempts": [
+          "local_deterministic:fallback"
+        ],
+        "pass1_ops_planned": 5,
+        "pass2_reflection_ops_planned": 0,
+        "safety_gate_blocked_count": 0,
+        "pandera_checks_passed": 16,
+        "pandera_checks_total": 16
+      },
+      "notes": [
+        "Enumerated Warehouse 1/2/3 & Supplier A-D preserved, DMY dates & word quantities parsed"
+      ]
+    },
+    {
+      "benchmark": "5. BI Multi-Sheet Excel Workbook",
+      "filename": "bi_multisheet_report.xlsx",
+      "sheet_name": "Raw_Data",
+      "rows_before": 24,
+      "rows_after": 24,
+      "quality_score_before": 75.5,
+      "quality_score_after": 100.0,
+      "quality_lift": 24.5,
+      "observed_value_preservation_pct": 100.0,
+      "observed_value_mutations": 0,
+      "pandera_valid": true,
+      "pandera_checks_passed": 19,
+      "pandera_checks_total": 19,
+      "runtime_ms": 271.08,
+      "telemetry": {
+        "total_duration_ms": 271.08,
+        "llm_calls_count": 0,
+        "llm_total_latency_ms": 0.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "provider_attempts": [
+          "local_deterministic:fallback"
+        ],
+        "pass1_ops_planned": 8,
+        "pass2_reflection_ops_planned": 0,
+        "safety_gate_blocked_count": 0,
+        "pandera_checks_passed": 19,
+        "pandera_checks_total": 19
+      },
+      "notes": [
+        "Raw_Data selected over Workbook, banners & footer stripped, HR/IT & YYYY-MM-DD clean"
+      ]
+    },
+    {
+      "benchmark": "6. Masked Ground-Truth Imputation",
+      "filename": "masked_ground_truth.csv",
+      "sheet_name": null,
+      "rows_before": 100,
+      "rows_after": 100,
+      "quality_score_before": 80.9,
+      "quality_score_after": 98.6,
+      "quality_lift": 17.7,
+      "observed_value_preservation_pct": 100.0,
+      "observed_value_mutations": 0,
+      "pandera_valid": true,
+      "pandera_checks_passed": 13,
+      "pandera_checks_total": 13,
+      "runtime_ms": 328.3,
+      "telemetry": {
+        "total_duration_ms": 328.3,
+        "llm_calls_count": 0,
+        "llm_total_latency_ms": 0.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "provider_attempts": [
+          "local_deterministic:fallback"
+        ],
+        "pass1_ops_planned": 5,
+        "pass2_reflection_ops_planned": 0,
+        "safety_gate_blocked_count": 0,
+        "pandera_checks_passed": 13,
+        "pandera_checks_total": 13
+      },
+      "notes": [
+        "Masked 15/100 cells recovered via {'linear_relation'}; MAE=2.0240, RMSE=2.6101, observed mutations=0/385"
+      ]
+    }
+  ]
+}

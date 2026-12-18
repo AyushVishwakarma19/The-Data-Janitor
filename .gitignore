@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pkl
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+
+# Environment & Local Storage
+.env
+storage/
+backend/storage/
+*.db
+*.sqlite3
+
+# Logs
+*.log
+
+#Guide
+INTERVIEW_MASTER_GUIDE.md
