@@ -281,7 +281,7 @@ npm run build
 
 **Latest verified results**
 
-- **82/82** backend tests passed across [8 test files](backend/tests/). The frontend production build also passed.
+- **85/85** backend tests passed across [8 test files](backend/tests/). The frontend production build also passed.
 - **6/6** synthetic benchmark datasets passed **120/120** Pandera checks with **0 LLM calls**.
 - Mean quality **83.93 → 98.15** (**+14.22 pts**) · Mean runtime **353.03 ms** per dataset.
 - Imputation preserved **100%** of observed values (**0 overwrites**). On the 15 masked values, the linear fit achieved **MAE 2.024** and **RMSE 2.6101**.

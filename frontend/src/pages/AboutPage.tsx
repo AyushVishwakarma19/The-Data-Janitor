@@ -160,7 +160,7 @@ const TECH_STACK_GROUPS = [
       "RapidFuzz & cleanco",
       "dateparser, phonenumbers, pycountry, email-validator, word2number",
       "React 18, TypeScript, Vite & Lucide React",
-      "pytest (82 tests across 8 test files)",
+      "pytest (85 tests across 8 test files)",
     ],
   },
 ];
