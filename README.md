@@ -6,6 +6,14 @@ The Data Janitor profiles your spreadsheet and applies deterministic Python oper
 
 You can run the entire workflow locally. If you enable AI, a provider can suggest a cleaning plan. The local planner takes over automatically when no provider is available, and the same safety checks apply to both paths.
 
+## Live Demo
+
+- [**Live App (Vercel)**](https://the-data-janitor.vercel.app/)
+- [**Backend API (Render)**](https://the-data-janitor.onrender.com/api/health) — check the API status
+- [**GitHub Repo**](https://github.com/AyushVishwakarma19/The-Data-Janitor)
+
+> *The free Render backend sleeps after about 15 minutes of inactivity. The first request after that may take 30–50 seconds to wake it up. Each browser automatically gets its own isolated History through an anonymous `X-Client-ID` stored in `localStorage`.*
+
 ---
 
 ## 🛡️ Core Philosophy: Deterministic-First & Zero Silent Data Loss
@@ -153,7 +161,14 @@ Follow the pipeline from upload and profiling through planning, execution, and v
 
 ### 1. Prerequisites
 
-Install Python, Node.js, and npm. Open two terminals at the repository root.
+Install Git, Python, Node.js, and npm. In Terminal 1, clone the repository and enter the project directory.
+
+```bash
+git clone https://github.com/AyushVishwakarma19/The-Data-Janitor.git
+cd The-Data-Janitor
+```
+
+Open Terminal 2 in the same `The-Data-Janitor` directory.
 
 **No API keys are required.** With provider keys unset, `LocalDeterministicEngine` handles planning locally.
 
@@ -188,6 +203,14 @@ python -m pip install -r requirements.txt
 ### 4. Configure Environment Variables (Optional)
 
 Skip this step for local defaults. To enable remote planning or change limits, copy [`.env.example`](.env.example) to `.env` at the **repository root**. Set only the provider keys you intend to use. Restart the backend after changing settings.
+
+**Optional frontend configuration.** Leave `VITE_API_BASE_URL` unset to use the local Vite proxy. To connect to Render, set the following variable in Vercel before building, or copy [`frontend/.env.example`](frontend/.env.example) to `frontend/.env` and set it there before starting Vite.
+
+```dotenv
+VITE_API_BASE_URL=https://the-data-janitor.onrender.com
+```
+
+The frontend adds `/api` automatically. On Render, include the frontend origin in `CORS_ORIGINS`.
 
 <details>
 <summary>View environment variables and defaults</summary>
@@ -231,10 +254,11 @@ From the repository root, install the frontend dependencies and start Vite.
 
 ```sh
 cd frontend
-npm install && npm run dev
+npm install
+npm run dev
 ```
 
-In Windows PowerShell 5.1, run the two npm commands on separate lines. Vite proxies `/api` to `http://127.0.0.1:8000`.
+By default, Vite proxies `/api` to `http://127.0.0.1:8000`.
 
 Open [http://localhost:5173](http://localhost:5173) → click **Try Random Sample (CSV / XLSX)** → inspect **Diff** in **Spreadsheet** → download the **Proof Report** under **Quality & Audit**.
 
