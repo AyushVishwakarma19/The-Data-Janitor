@@ -136,6 +136,8 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
       .then((g) => {
         if (cancelled || reqSeq !== gridReqSeqRef.current) return;
         setGrid(g);
+        // An edit can remove the last match on a filtered page. Follow the server's clamped page.
+        if (g.page !== page) setPage(g.page);
       })
       .catch((err) => {
         if (cancelled || reqSeq !== gridReqSeqRef.current) return;

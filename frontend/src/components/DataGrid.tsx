@@ -17,6 +17,7 @@ import type {
   ColumnProfile,
   FlaggedIssue,
   GridQueryResponse,
+  GridRow,
   ManualOperationPayload,
 } from "../types";
 
@@ -92,8 +93,27 @@ const FILTER_HINTS: Record<"missing" | "flagged" | "imputed" | "changed", string
   missing: "Rows with empty cells",
   flagged: "Rows with values flagged for review",
   imputed: "Rows with statistically estimated values",
-  changed: "Rows updated from your original upload",
+  changed: "Rows with edits or fixes, excluding estimates",
 };
+
+function estimateMethod(row: GridRow, column: string) {
+  const method = row.imputed_columns?.[column];
+  const value = row.values[column];
+  return typeof method === "string" && value != null && value !== "" ? method : undefined;
+}
+
+function cellDiff(row: GridRow, column: string) {
+  const method = estimateMethod(row, column);
+  if (!method && !row.changed_columns.includes(column)) return undefined;
+
+  // Quotes distinguish text from numbers, booleans and null, and preserve edge spaces.
+  const before = Object.prototype.hasOwnProperty.call(row.original_values, column)
+    ? JSON.stringify(row.original_values[column])
+    : "No original";
+  const after = JSON.stringify(row.values[column]);
+  const label = method ? `Estimated (${method})` : "Modified";
+  return { method, text: `${label} · ${before} → ${after}` };
+}
 
 export const DataGrid: React.FC<DataGridProps> = ({
   grid,
@@ -149,22 +169,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
   const selectedCellCol = selection.type === "cell" ? selection.column ?? undefined : undefined;
   const selectedCellValue =
     selectedRowObj && selectedCellCol ? selectedRowObj.values[selectedCellCol] : undefined;
-  const selectedCellOrig =
-    selectedRowObj && selectedCellCol ? selectedRowObj.original_values[selectedCellCol] : undefined;
   const selectedCellImputed =
-    selectedRowObj && selectedCellCol ? selectedRowObj.imputed_columns?.[selectedCellCol] : undefined;
-  const selectedCellChanged = Boolean(
-    selectedRowObj &&
-      selectedCellCol &&
-      !selectedCellImputed &&
-      selectedRowObj.changed_columns.includes(selectedCellCol)
-  );
-  const isSelectedNull =
-    selectedCellValue === null || selectedCellValue === undefined || selectedCellValue === "";
-  const hasSelectedRawOrig =
-    selectedCellOrig !== null &&
-    selectedCellOrig !== undefined &&
-    String(selectedCellOrig).trim() !== "";
+    selectedRowObj && selectedCellCol ? estimateMethod(selectedRowObj, selectedCellCol) : undefined;
+  const selectedDiff =
+    showDiff && selectedRowObj && selectedCellCol ? cellDiff(selectedRowObj, selectedCellCol) : undefined;
   const selectedCellFlags =
     selectedRowObj && selectedCellCol
       ? flaggedIssues.filter((fl) => {
@@ -459,9 +467,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
             type="button"
             className="dj-btn"
             onClick={onToggleDiff}
+            aria-label="Show differences from original"
+            aria-pressed={showDiff}
             title={
               showDiff
-                ? "Diff highlights are ON (showing Modified and Estimated cells). Click to turn off."
+                ? "Hover over or select a highlighted cell to compare original → cleaned. Click to hide changes."
                 : "Diff highlights are OFF. Click to highlight Modified and Estimated cells."
             }
             style={{
@@ -569,6 +579,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
               <tr>
                 <th className="row-num-head">#</th>
                 {grid.columns.map((col) => {
+                  const previousName = grid.renamed_columns?.[col.name];
+                  const originalName = showDiff && typeof previousName === "string" ? previousName : undefined;
                   const isColSelected =
                     filterCol === col.name ||
                     ((selection.type === "column" || selection.type === "cell") &&
@@ -583,7 +595,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       className={isColSelected ? "selected-col" : ""}
                       onClick={() => onSelect({ type: "column", column: col.name })}
                       style={{ minWidth: bounds.minWidth, maxWidth: bounds.maxWidth }}
-                      title={`Column '${col.name}' (${col.dtype})`}
+                      title={originalName ? `Renamed · ${originalName} → ${col.name}` : `Column '${col.name}' (${col.dtype})`}
                     >
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
@@ -631,6 +643,11 @@ export const DataGrid: React.FC<DataGridProps> = ({
                         >
                           {col.dtype}
                         </span>
+                        {originalName && (
+                          <span style={{ fontSize: "0.74rem", color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis" }}>
+                            was {originalName}
+                          </span>
+                        )}
                         {col.missing_count > 0 && (
                           <span
                             style={{
@@ -670,14 +687,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     </td>
                     {grid.columns.map((col) => {
                       const val = row.values[col.name];
-                      const origVal = row.original_values[col.name];
-                      const imputedMethod = row.imputed_columns?.[col.name];
+                      const diff = showDiff ? cellDiff(row, col.name) : undefined;
                       const isNull = val === null || val === undefined || val === "";
-                      const isImputed = Boolean(imputedMethod) && !isNull;
-                      const isChanged =
-                        (showDiff || filterMode === "changed") &&
-                        !isImputed &&
-                        row.changed_columns.includes(col.name);
+                      const isImputed = Boolean(diff?.method);
+                      const isChanged = Boolean(diff) && !isImputed;
                       const isFlagged = row.flagged_columns.includes(col.name);
                       const isSelected =
                         selection.type === "cell" &&
@@ -695,11 +708,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
 
                       const cls = [
                         isSelected ? "cell-selected" : "",
-                        isImputed && (showDiff || filterMode === "imputed")
-                          ? "cell-imputed"
-                          : isChanged
-                          ? "cell-changed"
-                          : "",
+                        isImputed ? "cell-imputed" : isChanged ? "cell-changed" : "",
                         isFlagged ? "cell-flagged" : "",
                         isNull ? "cell-null" : "",
                         filterMode === "missing" && isNull && colMatchActive ? "cell-null-focus" : "",
@@ -722,15 +731,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                               previewValue: val,
                             })
                           }
-                          title={
-                            isImputed
-                              ? `Estimated (${imputedMethod}): ${String(val)} | Original: null`
-                              : isChanged
-                              ? `Modified: ${String(val ?? "null")} | Original: ${String(origVal ?? "null")}`
-                              : isFlagged
-                              ? `${String(val ?? "null")} — Flagged for review`
-                              : `${String(val ?? "null")}`
-                          }
+                          title={`${diff?.text ?? String(val ?? "null")}${isFlagged ? " — Flagged for review" : ""}`}
                         >
                           {isNull ? (
                             <span
@@ -746,9 +747,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
                                 {String(val)}
                               </span>
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                                {isImputed && (showDiff || filterMode === "imputed") && (
+                                {isImputed && (
                                   <span
-                                    title={`Statistically estimated (${imputedMethod})`}
                                     style={{
                                       fontSize: "0.68rem",
                                       padding: "1px 5px",
@@ -943,17 +943,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 </span>
               )}
             </div>
-            {(selectedCellImputed || selectedCellChanged || isSelectedNull) && (
-              <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.78rem", color: "var(--ink-secondary)", flexShrink: 0 }}>
-                {selectedCellImputed
-                  ? hasSelectedRawOrig
-                    ? `Estimated (${selectedCellImputed}) · Original token: "${String(selectedCellOrig)}"`
-                    : `Estimated (${selectedCellImputed}) · Original: null`
-                  : isSelectedNull && hasSelectedRawOrig
-                  ? `Original token: "${String(selectedCellOrig)}" (standardized to null)`
-                  : isSelectedNull
-                  ? "Original: null (preserved blank)"
-                  : `Original: ${hasSelectedRawOrig ? String(selectedCellOrig) : "null"}`}
+            {selectedDiff && (
+              <span className={`dj-cell-comparison${selectedDiff.method ? " estimated" : ""}`}>
+                {selectedDiff.text}
               </span>
             )}
             {primaryFlagNote && (
@@ -999,7 +991,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                 {loading && " · Updating..."}
               </span>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                {showDiff && <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                   <span
                     style={{
                       width: 11,
@@ -1012,8 +1004,8 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     }}
                   />
                   Modified
-                </span>
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                </span>}
+                {showDiff && <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                   <span
                     style={{
                       width: 11,
@@ -1028,7 +1020,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                     }}
                   />
                   Estimated (~)
-                </span>
+                </span>}
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                   <AlertTriangle size={12} color="var(--taupe-accent)" />
                   Flagged

@@ -282,6 +282,7 @@ export interface GridRow {
 export interface GridQueryResponse {
   session_id: string;
   columns: ColumnProfile[];
+  renamed_columns?: Record<string, string>;
   rows: GridRow[];
   total_rows: number;
   filtered_rows: number;

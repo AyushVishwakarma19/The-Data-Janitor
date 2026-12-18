@@ -844,18 +844,38 @@ table {
 }
 
 .dj-table tbody td.cell-changed {
-  background-color: rgba(34, 34, 59, 0.045) !important;
+  background-color: rgba(34, 34, 59, 0.08) !important;
   border-left: 3px solid #22223B;
   padding-left: 9px;
 }
 
 .dj-table tbody td.cell-imputed {
-  background-color: rgba(109, 91, 77, 0.08) !important;
+  background-color: rgba(109, 91, 77, 0.12) !important;
   background-image: radial-gradient(rgba(109, 91, 77, 0.16) 0.75px, transparent 0.75px);
   background-size: 8px 8px;
   border-left: 3px dashed #6D5B4D;
   border-bottom: 1px dashed rgba(109, 91, 77, 0.45);
   padding-left: 9px;
+}
+
+.dj-cell-comparison {
+  max-width: 100%;
+  max-height: 6em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  padding: 4px 8px;
+  border-left: 3px solid var(--indigo-900);
+  background: var(--surface-tint);
+  color: var(--ink-primary);
+  font-family: var(--font-mono);
+  font-size: 0.81rem;
+}
+
+.dj-cell-comparison.estimated {
+  border-left: 3px dashed var(--taupe-accent);
+  background: var(--taupe-soft);
+  color: var(--espresso-accent);
 }
 
 .dj-table tbody td.cell-flagged {

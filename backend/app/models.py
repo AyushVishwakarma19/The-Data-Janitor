@@ -334,6 +334,7 @@ class GridRow(BaseModel):
 class GridQueryResponse(BaseModel):
     session_id: str
     columns: List[ColumnProfile]
+    renamed_columns: Dict[str, str] = Field(default_factory=dict)
     rows: List[GridRow]
     total_rows: int
     filtered_rows: int

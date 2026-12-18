@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import time
@@ -18,7 +19,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.database import Database
 from app.main import app
-from app.models import PlannedOperation
+from app.models import ManualOperationRequest, PlannedOperation
 from app.operations import execute_operations
 from app.orchestrator import SessionManager, _save_dataframe
 
@@ -72,6 +73,52 @@ def test_settings_defaults_and_cors_no_wildcard():
     cors_mw = next((m for m in app.user_middleware if m.cls is CORSMiddleware), None)
     assert cors_mw is not None
     assert "*" not in (cors_mw.kwargs.get("allow_origins") or [])
+
+
+@pytest.mark.parametrize("use_pickle", [False, True], ids=["default", "pickle"])
+def test_grid_diff_survives_deletion_paging_and_rename(isolated_env, monkeypatch, use_pickle):
+    mgr, _, _ = isolated_env
+    if use_pickle:
+        monkeypatch.setattr("app.orchestrator.HAS_PARQUET", False)
+    raw = "record_id,active,amount,person\n" + "".join(
+        f"R-{i:03},{'?' if i == 101 else 'False.' if i % 3 == 0 else 'True.'},{1000 + i},"
+        + ('"  Ada  "' if i == 101 else f"Person {i}") + "\n"
+        for i in range(102)
+    )
+    sid = mgr.initialize_upload("diff.csv", raw.encode())
+    asyncio.run(mgr.run_cleaning_pipeline(sid))
+    mgr.apply_manual_operation(sid, ManualOperationRequest(op="delete_rows", row_indices=[0]))
+    for old, new in [("person", "full name"), ("full name", "recipient"), ("active", "status")]:
+        mgr.apply_manual_operation(sid, ManualOperationRequest(op="rename_column", column=old, new_name=new))
+
+    # A cache rebuild must recover the same column history from the sheet's active logs.
+    (mgr.session_dir(sid) / "grid_meta.json").unlink()
+    page = mgr.query_grid(sid, page=2, filter_mode="changed")
+    assert page.renamed_columns == {"recipient": "person", "status": "active"}
+    assert page.filtered_rows == page.filter_counts["changed"] == 101
+    assert page.matched_columns["amount"] == 101
+    assert page.matched_columns["recipient"] == 1
+    assert page.matched_columns["status"] == 100
+    row, = page.rows
+    assert row.row_index == 100
+    assert row.original_values == {"record_id": "R-101", "status": "?", "amount": "1101", "recipient": "  Ada  "}
+    assert row.values == {"record_id": "R-101", "status": True, "amount": 1101, "recipient": "Ada"}
+    assert row.imputed_columns == {"status": "mode"}
+    assert "amount" in row.changed_columns and "recipient" in row.changed_columns
+    assert mgr.query_grid(sid, sort_by="record_id", sort_dir="desc").rows[0] == row
+    assert mgr.query_grid(sid, filter_mode="changed", filter_col="recipient").rows == [row]
+    assert mgr.query_grid(sid, filter_mode="imputed", filter_col="status").rows == [row]
+    assert mgr.query_grid(sid, filter_mode="changed", filter_col="status").filtered_rows == 100
+
+    mgr.undo_manual_operation(sid)
+    restored = mgr.query_grid(sid, page=2).rows[0]
+    assert restored.original_values["active"] == "?" and restored.imputed_columns == {"active": "mode"}
+    mgr.redo_manual_operation(sid)
+    assert mgr.query_grid(sid, page=2).rows == [row]
+    mgr.apply_manual_operation(sid, ManualOperationRequest(op="set_cell_value", column="recipient", row_index=100, value=None))
+    cleared = mgr.query_grid(sid, page=2).rows[0]
+    assert cleared.original_values["recipient"] == "  Ada  " and cleared.values["recipient"] is None
+    assert "recipient" in cleared.changed_columns
 
 
 def test_parquet_storage_disk_grid_meta_and_duckdb_100k_query(isolated_env):

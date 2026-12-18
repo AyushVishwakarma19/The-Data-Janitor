@@ -897,8 +897,10 @@ class SessionManager:
             wpath = _save_dataframe(cleaned_df, art_dir, "working")
             opath = _resolve_df_file(art_dir, "original")
             self._save_imputed_cells(session_id, imputed_cells_map, sheet_name=sheet_label, sess=sess)
+            log_dicts = [entry.model_dump() for entry in op_logs]
             self._build_and_save_grid_meta(
                 art_dir,
+                operation_logs=log_dicts,
                 working_path=wpath,
                 orig_path=opath,
                 imputed_cells_map=imputed_cells_map,
@@ -911,7 +913,6 @@ class SessionManager:
             applied_count = sum(
                 1 for entry in op_logs if entry.status == "applied" and entry.affected_count > 0
             )
-            log_dicts = [entry.model_dump() for entry in op_logs]
             for ld in log_dicts:
                 self.db.add_operation_log(session_id, ld, sheet_name=sheet_db_key)
             self.db.replace_flagged_issues(session_id, flag_dicts, sheet_name=sheet_db_key)
@@ -1728,27 +1729,62 @@ class SessionManager:
                 default=str,
             ).encode("utf-8")
         ).hexdigest()
-        return [int(w_st.st_mtime_ns), int(w_st.st_size), int(i_mtime), flags_sig]
+        # Invalidate older caches that compared by current column name and display text.
+        return [2, int(w_st.st_mtime_ns), int(w_st.st_size), int(i_mtime), flags_sig]
+
+    @staticmethod
+    def _grid_values_differ(before: Any, after: Any) -> bool:
+        # JSON numbers can compare equal across integer/float storage, but true is not 1.
+        return before != after or isinstance(before, bool) != isinstance(after, bool)
+
+    @staticmethod
+    def _grid_original_frame(original: pd.DataFrame, renamed: Dict[str, str]) -> pd.DataFrame:
+        if not renamed:
+            return original
+        aliases = {src: col for col, src in renamed.items()}
+        # A rename can reuse the name of a column dropped during cleaning.
+        original = original.drop(columns=renamed.keys() - aliases.keys(), errors="ignore")
+        return original.rename(columns=aliases)
+
+    @classmethod
+    def _modified_mask(
+        cls, current: pd.Series, original: Optional[pd.Series], new_rows: pd.Series,
+        estimated: Optional[pd.Series],
+    ) -> pd.Series:
+        if original is None:
+            changed = pd.Series(True, index=current.index)
+        else:
+            changed = new_rows | (current.isna() != original.isna())
+            observed = current.notna() & original.notna() & ~new_rows
+            if observed.any():
+                changed.loc[observed] = [
+                    cls._grid_values_differ(to_json_safe(a), to_json_safe(b))
+                    for a, b in zip(current[observed].tolist(), original[observed].tolist())
+                ]
+        # The Modified and Estimated filters describe distinct cells, possibly on the same row.
+        return changed if estimated is None else changed & ~estimated
 
     @staticmethod
     def _duck_changed_expr(
         col_name: str,
-        orig_cols_set: Set[str],
+        source_columns: Dict[str, str],
         w_types: Dict[str, str],
         o_types: Dict[str, str],
     ) -> str:
-        qc = _sql_ident(col_name)
-        if col_name not in orig_cols_set:
-            return "TRUE"
-        wt = str(w_types.get(col_name, "VARCHAR")).upper()
-        ot = str(o_types.get(col_name, "VARCHAR")).upper()
+        modified = f"NOT COALESCE(list_contains(ia.cols, {_sql_lit(col_name)}), FALSE)"
+        if col_name not in source_columns:
+            return modified
+        source = source_columns[col_name]
+        wc, oc = f"w.{_sql_ident(col_name)}", f"o.{_sql_ident(source)}"
+        wt, ot = w_types[col_name], o_types[source]
         w_is_num = any(wt.startswith(nt) for nt in _NUMERIC_DUCK_TYPES)
         o_is_num = any(ot.startswith(nt) for nt in _NUMERIC_DUCK_TYPES)
-        if w_is_num and o_is_num:
-            return f"(o.__dj_o_lbl__ IS NULL OR TRY_CAST(w.{qc} AS DOUBLE) IS DISTINCT FROM TRY_CAST(o.{qc} AS DOUBLE))"
-        if wt == "BOOLEAN" and ot == "BOOLEAN":
-            return f"(o.__dj_o_lbl__ IS NULL OR w.{qc} IS DISTINCT FROM o.{qc})"
-        return f"(o.__dj_o_lbl__ IS NULL OR CAST(w.{qc} AS VARCHAR) IS DISTINCT FROM CAST(o.{qc} AS VARCHAR))"
+        if wt == ot or (w_is_num and o_is_num):
+            different = f"{wc} IS DISTINCT FROM {oc}"
+        else:
+            # A conversion such as "1200" to 1200 is visible even when the text matches.
+            different = f"{wc} IS NOT NULL OR {oc} IS NOT NULL"
+        return f"({modified} AND (o.__dj_o_lbl__ IS NULL OR {different}))"
 
     @staticmethod
     def _register_aux_tables_duckdb(
@@ -1789,6 +1825,7 @@ class SessionManager:
     def _build_and_save_grid_meta(
         self,
         art_dir: Path,
+        operation_logs: List[Dict[str, Any]],
         working_path: Optional[Path] = None,
         orig_path: Optional[Path] = None,
         imputed_cells_map: Optional[Dict[str, Dict[str, str]]] = None,
@@ -1824,6 +1861,15 @@ class SessionManager:
         work_cols = [cp["name"] for cp in columns_dicts]
         work_cols_set = set(work_cols)
 
+        # Replay only active renames in sheet order, including chains and undo/redo.
+        renamed: Dict[str, str] = {}
+        for entry in operation_logs:
+            if (entry["operation"] == "rename_column" and entry["status"] in {"applied", "user_edit"}
+                    and entry.get("before_samples") and entry.get("after_samples")):
+                old, new = entry["before_samples"][0], entry["after_samples"][0]
+                renamed[new] = renamed.pop(old, old)
+        renamed = {col: src for col, src in renamed.items() if col in work_cols_set and col != src}
+
         mode_counts: Dict[str, Dict[str, int]] = {
             "missing": {},
             "flagged": {},
@@ -1845,7 +1891,8 @@ class SessionManager:
                 o_desc = con.execute(f"DESCRIBE SELECT * FROM read_parquet({o_lit})").fetchall()
                 w_types = {str(r[0]): str(r[1]).upper() for r in w_desc}
                 o_types = {str(r[0]): str(r[1]).upper() for r in o_desc}
-                orig_cols_set = {c for c in o_types.keys() if c != o_idx_col}
+                sources = {c: renamed.get(c, c) for c in work_cols}
+                source_columns = {c: src for c, src in sources.items() if src in o_types and src != o_idx_col}
 
                 self._register_aux_tables_duckdb(con, work_cols_set, imputed_cells_map, flags)
                 con.execute(
@@ -1871,15 +1918,11 @@ class SessionManager:
 
                 missing_any_terms = [f"(w.{_sql_ident(c)} IS NULL)" for c in work_cols]
                 changed_any_terms = [
-                    self._duck_changed_expr(c, orig_cols_set, w_types, o_types)
+                    self._duck_changed_expr(c, source_columns, w_types, o_types)
                     for c in work_cols
                 ]
                 missing_any_sql = " OR ".join(missing_any_terms) if missing_any_terms else "FALSE"
-                changed_any_sql = (
-                    "o.__dj_o_lbl__ IS NULL OR " + " OR ".join(changed_any_terms)
-                    if changed_any_terms
-                    else "o.__dj_o_lbl__ IS NULL"
-                )
+                changed_any_sql = " OR ".join(changed_any_terms) or "FALSE"
                 tot_row = con.execute(
                     f"""
                     SELECT COUNT(*)::BIGINT AS c_all,
@@ -1905,7 +1948,7 @@ class SessionManager:
                     for c in chunk:
                         qc = _sql_ident(c)
                         c_lit = _sql_lit(c)
-                        chg_e = self._duck_changed_expr(c, orig_cols_set, w_types, o_types)
+                        chg_e = self._duck_changed_expr(c, source_columns, w_types, o_types)
                         exprs.extend(
                             [
                                 f"COUNT(*) FILTER (WHERE w.{qc} IS NULL)::BIGINT",
@@ -1941,7 +1984,8 @@ class SessionManager:
                     "o_idx_col": o_idx_col,
                     "w_types": w_types,
                     "o_types": o_types,
-                    "orig_cols": sorted(orig_cols_set),
+                    "source_columns": source_columns,
+                    "renamed_columns": renamed,
                 }
                 (art_dir / "grid_meta.json").write_text(json.dumps(meta), encoding="utf-8")
                 return meta
@@ -1952,6 +1996,7 @@ class SessionManager:
         assert working_df is not None
         if orig_df is None:
             orig_df = _load_dataframe(art_dir, "original")
+        orig_df = self._grid_original_frame(orig_df, renamed)
         flagged_rows_by_col: Dict[str, Set[int]] = {}
         for fl in flags:
             if fl.get("row_index") is not None:
@@ -1970,9 +2015,8 @@ class SessionManager:
             "missing": pd.Series(False, index=working_df.index),
             "flagged": pd.Series(False, index=working_df.index),
             "imputed": pd.Series(False, index=working_df.index),
-            "changed": new_row_mask.copy(),
+            "changed": pd.Series(False, index=working_df.index),
         }
-        orig_col_set = set(orig_df.columns)
         for c in working_df.columns:
             c_str = str(c)
             ws = working_df[c]
@@ -1989,30 +2033,17 @@ class SessionManager:
                     mode_counts["flagged"][c_str] = f_cnt
                     mode_totals["flagged"] |= f_mask
             imp_rows = imputed_cells_map.get(c_str)
-            if imp_rows:
-                i_mask = lbl_str_series.isin(set(imp_rows.keys()))
+            i_mask = lbl_str_series.isin(imp_rows) if imp_rows else None
+            if i_mask is not None:
                 i_cnt = int(i_mask.sum())
                 if i_cnt > 0:
                     mode_counts["imputed"][c_str] = i_cnt
                     mode_totals["imputed"] |= i_mask
-            if c in orig_col_set:
-                os_col = orig_aligned[c]
-                c_mask = new_row_mask | (m_mask != os_col.isna())
-                both_obs = (~m_mask) & (~os_col.isna()) & (~new_row_mask)
-                if bool(both_obs.any()):
-                    diffs = [
-                        False if (type(a) is type(b) and a == b) else (to_json_safe(a) != to_json_safe(b))
-                        for a, b in zip(ws[both_obs].tolist(), os_col[both_obs].tolist())
-                    ]
-                    if any(diffs):
-                        c_mask.loc[both_obs] = diffs
-                c_cnt = int(c_mask.sum())
-                if c_cnt > 0:
-                    mode_counts["changed"][c_str] = c_cnt
-                    mode_totals["changed"] |= c_mask
-            elif row_count > 0:
-                mode_counts["changed"][c_str] = row_count
-                mode_totals["changed"] |= pd.Series(True, index=working_df.index)
+            c_mask = self._modified_mask(ws, orig_aligned.get(c), new_row_mask, i_mask)
+            c_cnt = int(c_mask.sum())
+            if c_cnt > 0:
+                mode_counts["changed"][c_str] = c_cnt
+                mode_totals["changed"] |= c_mask
 
         filter_counts = {
             "all": int(row_count),
@@ -2024,6 +2055,7 @@ class SessionManager:
         meta = {
             "key": cache_key,
             "columns": columns_dicts,
+            "renamed_columns": renamed,
             "filter_counts": filter_counts,
             "mode_counts": mode_counts,
         }
@@ -2077,6 +2109,7 @@ class SessionManager:
         if meta is None:
             meta = self._build_and_save_grid_meta(
                 art_dir,
+                operation_logs=self.db.get_operation_logs(session_id, sheet_name=db_key),
                 working_path=wpath,
                 orig_path=opath,
                 imputed_cells_map=imputed_cells_map,
@@ -2098,8 +2131,8 @@ class SessionManager:
             o_idx_col = meta.get("o_idx_col") or _get_parquet_index_col(opath)
             w_types = dict(meta.get("w_types") or {})
             o_types = dict(meta.get("o_types") or {})
-            orig_cols_set = set(meta.get("orig_cols") or [])
-            common_cols = [c for c in work_cols if c in orig_cols_set]
+            source_columns = meta["source_columns"]
+            common_cols = list(source_columns)
 
             w_lit = _sql_lit(wpath.as_posix())
             o_lit = _sql_lit(opath.as_posix())
@@ -2164,15 +2197,15 @@ class SessionManager:
                         where_parts.append("ia.cols IS NOT NULL")
                 elif norm_mode == "changed":
                     if has_fcol:
-                        where_parts.append(self._duck_changed_expr(fc, orig_cols_set, w_types, o_types))
+                        where_parts.append(self._duck_changed_expr(fc, source_columns, w_types, o_types))
                     elif work_cols:
                         chg_terms = [
-                            self._duck_changed_expr(c, orig_cols_set, w_types, o_types)
+                            self._duck_changed_expr(c, source_columns, w_types, o_types)
                             for c in work_cols
                         ]
-                        where_parts.append("(o.__dj_o_lbl__ IS NULL OR " + " OR ".join(chg_terms) + ")")
+                        where_parts.append("(" + " OR ".join(chg_terms) + ")")
                     else:
-                        where_parts.append("o.__dj_o_lbl__ IS NULL")
+                        where_parts.append("FALSE")
 
                 where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
 
@@ -2195,7 +2228,7 @@ class SessionManager:
                     order_sql = "ORDER BY w.__dj_pos__ ASC"
 
                 w_select = [f"w.{_sql_ident(c)} AS {_sql_ident(f'__w_{i}')}" for i, c in enumerate(work_cols)]
-                o_select = [f"o.{_sql_ident(c)} AS {_sql_ident(f'__o_{i}')}" for i, c in enumerate(common_cols)]
+                o_select = [f"o.{_sql_ident(source_columns[c])} AS {_sql_ident(f'__o_{i}')}" for i, c in enumerate(common_cols)]
                 select_items = ["w.__dj_pos__", "w.__dj_lbl__", "(o.__dj_o_lbl__ IS NOT NULL) AS __has_orig__"] + w_select + o_select
                 sql_page = (
                     f"SELECT {', '.join(select_items)} {join_clause} {where_sql} "
@@ -2232,8 +2265,8 @@ class SessionManager:
                     if has_orig and col_str in o_val_by_col:
                         ov = to_json_safe(o_val_by_col[col_str])
                         orig_vals[col_str] = ov
-                        if ov != val:
-                            changed_cols.append(col_str)
+                    if col_str not in orig_vals or self._grid_values_differ(orig_vals[col_str], val):
+                        changed_cols.append(col_str)
 
                 rows.append(
                     GridRow(
@@ -2249,6 +2282,7 @@ class SessionManager:
             return GridQueryResponse(
                 session_id=session_id,
                 columns=columns,
+                renamed_columns=meta["renamed_columns"],
                 rows=rows,
                 total_rows=total_rows_count,
                 filtered_rows=filtered_total,
@@ -2261,6 +2295,7 @@ class SessionManager:
 
         # Fallback Pandas path (when pyarrow/duckdb are not available or legacy .pkl session)
         working, original = _load_dataframe(art_dir, "working"), _load_dataframe(art_dir, "original")
+        original = self._grid_original_frame(original, meta["renamed_columns"])
         has_sort = bool(sort_by and sort_by in working.columns)
         fast_unfiltered = not search.strip() and norm_mode == "all" and not has_sort
 
@@ -2306,20 +2341,10 @@ class SessionManager:
                             m_filter |= lbl_str_series.isin(keys)
                 elif norm_mode == "changed":
                     new_row_mask = pd.Series(~working.index.isin(orig_aligned_source.index), index=working.index)
-                    m_filter |= new_row_mask
                     for c in target_cols:
-                        if c not in original.columns:
-                            m_filter |= True
-                        else:
-                            ws, os_col = working[c], orig_aligned[c]
-                            cm = ws.isna() != os_col.isna()
-                            both_obs = (~ws.isna()) & (~os_col.isna()) & (~new_row_mask)
-                            if bool(both_obs.any()):
-                                cm.loc[both_obs] = [
-                                    to_json_safe(a) != to_json_safe(b)
-                                    for a, b in zip(ws[both_obs].tolist(), os_col[both_obs].tolist())
-                                ]
-                            m_filter |= cm
+                        imp_rows = imputed_cells_map.get(str(c))
+                        i_mask = lbl_str_series.isin(imp_rows) if imp_rows else None
+                        m_filter |= self._modified_mask(working[c], orig_aligned.get(c), new_row_mask, i_mask)
                 mask &= m_filter
 
             filtered_df = working.loc[mask].copy()
@@ -2376,8 +2401,8 @@ class SessionManager:
                     raw_ov = orig_rec[c] if orig_rec is not None else original.at[lbl, c]
                     ov = to_json_safe(raw_ov)
                     orig_vals[col_str] = ov
-                    if ov != val:
-                        changed_cols.append(col_str)
+                if col_str not in orig_vals or self._grid_values_differ(orig_vals[col_str], val):
+                    changed_cols.append(col_str)
             rows.append(
                 GridRow(
                     row_index=pos,
@@ -2392,6 +2417,7 @@ class SessionManager:
         return GridQueryResponse(
             session_id=session_id,
             columns=columns,
+            renamed_columns=meta["renamed_columns"],
             rows=rows,
             total_rows=total_rows_count,
             filtered_rows=filtered_total,
@@ -3259,6 +3285,7 @@ class SessionManager:
 
         self._build_and_save_grid_meta(
             art_dir,
+            operation_logs=op_logs,
             working_path=wpath,
             orig_path=opath,
             imputed_cells_map=imp_cells,
@@ -3799,6 +3826,7 @@ class SessionManager:
         )
         self._build_and_save_grid_meta(
             art_dir,
+            operation_logs=self.db.get_operation_logs(session_id, sheet_name=db_key),
             working_path=_resolve_df_file(art_dir, "working"),
             orig_path=_resolve_df_file(art_dir, "original"),
             imputed_cells_map=imp_cells,
