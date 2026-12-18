@@ -11,12 +11,14 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    APIRouter, BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 from .config import get_settings
-from .database import Database
+from .database import DEFAULT_CLIENT_ID, Database
 from .models import (
     ChatRequest,
     ChatResponse,
@@ -85,7 +87,11 @@ async def api_access_token_guard(request: Request, call_next: Any) -> Response:
                 status_code=401,
                 content={"detail": "Unauthorized: valid Bearer token or X-API-Key required."},
             )
-    return await call_next(request)
+    response = await call_next(request)
+    # History and metrics share URLs across clients. Keep session responses out of shared caches.
+    if request.url.path.startswith("/api/sessions") or request.url.path == "/api/metrics":
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 # Registered after auth guard so CORS headers wrap all responses including 401 errors.
@@ -94,7 +100,30 @@ app.add_middleware(
     allow_origins=settings.cors_origin_list,
     allow_credentials=True,
     allow_methods=["*"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Client-ID", "Last-Event-ID"],
+)
+
+
+async def _get_client_id(request: Request, x_client_id: Optional[str] = Header(None)) -> str:
+    client_id = (x_client_id or "").strip()
+    # EventSource and native download links cannot attach a custom header.
+    if not client_id and request.method == "GET" and request.url.path.endswith(
+        ("/stream", "/export", "/report", "/recipe")
+    ):
+        client_id = request.query_params.get("client_id", "").strip()
+    return client_id or DEFAULT_CLIENT_ID
+
+
+def _require_owned_session(session_id: str, client_id: str = Depends(_get_client_id)) -> Dict[str, Any]:
+    sess = db.get_session(session_id, client_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return sess
+
+
+session_router = APIRouter(
+    prefix="/api/sessions/{session_id}",
+    dependencies=[Depends(_require_owned_session)],
 )
 
 
@@ -118,8 +147,8 @@ def health() -> Dict[str, Any]:
 
 
 @app.get("/api/metrics", response_model=SystemMetrics)
-def get_system_metrics() -> SystemMetrics:
-    return manager.get_system_metrics()
+def get_system_metrics(client_id: str = Depends(_get_client_id)) -> SystemMetrics:
+    return manager.get_system_metrics(client_id)
 
 
 @app.post("/api/inspect-workbook", response_model=WorkbookInspectResponse)
@@ -160,6 +189,7 @@ async def _handle_dataset_upload(
     sheets: Optional[str],
     recipe: Optional[str],
     recipe_file: Optional[UploadFile],
+    client_id: str,
 ) -> Dict[str, Any]:
     raw_bytes = await file.read()
 
@@ -195,6 +225,7 @@ async def _handle_dataset_upload(
             raw_bytes,
             sheets=parsed_sheets,
             recipe=parsed_recipe,
+            client_id=client_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -208,30 +239,29 @@ async def _handle_dataset_upload(
 @app.post("/api/sessions/upload")
 async def upload_dataset(
     background_tasks: BackgroundTasks,
+    client_id: str = Depends(_get_client_id),
     file: UploadFile = File(...),
     sheets: Optional[str] = Form(None),
     recipe: Optional[str] = Form(None),
     recipe_file: Optional[UploadFile] = File(None),
 ) -> Dict[str, Any]:
-    return await _handle_dataset_upload(background_tasks, file, sheets, recipe, recipe_file)
+    return await _handle_dataset_upload(background_tasks, file, sheets, recipe, recipe_file, client_id)
 
 
 @app.post("/api/upload")
 async def upload_dataset_alias(
     background_tasks: BackgroundTasks,
+    client_id: str = Depends(_get_client_id),
     file: UploadFile = File(...),
     sheets: Optional[str] = Form(None),
     recipe: Optional[str] = Form(None),
     recipe_file: Optional[UploadFile] = File(None),
 ) -> Dict[str, Any]:
-    return await _handle_dataset_upload(background_tasks, file, sheets, recipe, recipe_file)
+    return await _handle_dataset_upload(background_tasks, file, sheets, recipe, recipe_file, client_id)
 
 
-@app.get("/api/sessions/{session_id}/status", response_model=ProcessingStageInfo)
-def get_session_status(session_id: str) -> ProcessingStageInfo:
-    sess = db.get_session(session_id)
-    if not sess:
-        raise HTTPException(status_code=404, detail="Session not found.")
+@session_router.get("/status", response_model=ProcessingStageInfo)
+def get_session_status(session_id: str, sess: Dict[str, Any] = Depends(_require_owned_session)) -> ProcessingStageInfo:
     return ProcessingStageInfo(
         session_id=session_id,
         status=sess["status"],
@@ -244,12 +274,10 @@ def get_session_status(session_id: str) -> ProcessingStageInfo:
     )
 
 
-@app.get("/api/sessions/{session_id}/stream")
-async def stream_session_progress(session_id: str, request: Request) -> StreamingResponse:
-    sess0 = db.get_session(session_id)
-    if not sess0:
-        raise HTTPException(status_code=404, detail="Session not found.")
-
+@session_router.get("/stream")
+async def stream_session_progress(
+    session_id: str, request: Request, client_id: str = Depends(_get_client_id)
+) -> StreamingResponse:
     def _build_payload(sess: Dict[str, Any]) -> Dict[str, Any]:
         stage_idx = int(sess.get("stage_index") or 1)
         progress = int(sess.get("progress_pct") or 0)
@@ -273,7 +301,7 @@ async def stream_session_progress(session_id: str, request: Request) -> Streamin
             while True:
                 if await request.is_disconnected():
                     break
-                cur = db.get_session(session_id)
+                cur = db.get_session(session_id, client_id)
                 if not cur:
                     break
                 payload = _build_payload(cur)
@@ -303,11 +331,11 @@ async def stream_session_progress(session_id: str, request: Request) -> Streamin
 
 
 @app.get("/api/sessions", response_model=List[SessionSummary])
-def list_sessions() -> List[SessionSummary]:
-    return [_session_to_summary(s) for s in db.list_sessions()]
+def list_sessions(client_id: str = Depends(_get_client_id)) -> List[SessionSummary]:
+    return [_session_to_summary(s) for s in db.list_sessions(client_id)]
 
 
-@app.get("/api/sessions/{session_id}", response_model=SessionOverview)
+@session_router.get("", response_model=SessionOverview)
 def get_session_overview(
     session_id: str,
     sheet: Optional[str] = Query(None),
@@ -320,7 +348,7 @@ def get_session_overview(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/sessions/{session_id}/operations", response_model=SessionOverview)
+@session_router.post("/operations", response_model=SessionOverview)
 def apply_manual_operation(
     session_id: str,
     req: ManualOperationRequest,
@@ -334,7 +362,7 @@ def apply_manual_operation(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/sessions/{session_id}/undo", response_model=SessionOverview)
+@session_router.post("/undo", response_model=SessionOverview)
 def undo_session_operation(
     session_id: str,
     sheet: Optional[str] = Query(None),
@@ -347,7 +375,7 @@ def undo_session_operation(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/sessions/{session_id}/redo", response_model=SessionOverview)
+@session_router.post("/redo", response_model=SessionOverview)
 def redo_session_operation(
     session_id: str,
     sheet: Optional[str] = Query(None),
@@ -360,7 +388,7 @@ def redo_session_operation(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/sessions/{session_id}/flags/{flag_id}/dismiss", response_model=SessionOverview)
+@session_router.post("/flags/{flag_id}/dismiss", response_model=SessionOverview)
 def dismiss_session_flag(
     session_id: str,
     flag_id: str,
@@ -374,7 +402,7 @@ def dismiss_session_flag(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/sessions/{session_id}/abbreviations/dismiss", response_model=SessionOverview)
+@session_router.post("/abbreviations/dismiss", response_model=SessionOverview)
 def dismiss_session_abbreviation(
     session_id: str,
     payload: Dict[str, str],
@@ -391,11 +419,8 @@ def dismiss_session_abbreviation(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.delete("/api/sessions/{session_id}")
+@session_router.delete("")
 def delete_session(session_id: str) -> Dict[str, str]:
-    sess = db.get_session(session_id)
-    if not sess:
-        raise HTTPException(status_code=404, detail="Session not found.")
     import shutil
 
     shutil.rmtree(manager.session_dir(session_id), ignore_errors=True)
@@ -406,7 +431,7 @@ def delete_session(session_id: str) -> Dict[str, str]:
     return {"status": "deleted"}
 
 
-@app.get("/api/sessions/{session_id}/grid", response_model=GridQueryResponse)
+@session_router.get("/grid", response_model=GridQueryResponse)
 def get_session_grid(
     session_id: str,
     page: int = Query(1, ge=1),
@@ -418,9 +443,6 @@ def get_session_grid(
     filter_col: Optional[str] = Query(None),
     sheet: Optional[str] = Query(None),
 ) -> GridQueryResponse:
-    sess = db.get_session(session_id)
-    if not sess:
-        raise HTTPException(status_code=404, detail="Session not found.")
     try:
         return manager.query_grid(
             session_id=session_id,
@@ -437,7 +459,7 @@ def get_session_grid(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/sessions/{session_id}/chat", response_model=ChatResponse)
+@session_router.post("/chat", response_model=ChatResponse)
 async def chat_with_dataset(
     session_id: str,
     req: ChatRequest,
@@ -451,7 +473,7 @@ async def chat_with_dataset(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.get("/api/sessions/{session_id}/export")
+@session_router.get("/export")
 def export_cleaned_dataset(
     session_id: str,
     format: Optional[str] = Query(None, pattern="^(csv|xlsx|parquet|json)$"),
@@ -468,7 +490,7 @@ def export_cleaned_dataset(
     return FileResponse(path=str(out_path), filename=export_name, media_type=media_type)
 
 
-@app.get("/api/sessions/{session_id}/report")
+@session_router.get("/report")
 def download_cleaning_report(
     session_id: str,
     format: str = Query("md", pattern="^(md|json)$"),
@@ -489,7 +511,7 @@ def download_cleaning_report(
     )
 
 
-@app.get("/api/sessions/{session_id}/recipe")
+@session_router.get("/recipe")
 def download_cleaning_recipe(
     session_id: str,
     sheet: Optional[str] = Query(None),
@@ -505,6 +527,9 @@ def download_cleaning_recipe(
         media_type="application/json",
         headers={"Content-Disposition": f'attachment; filename="{recipe_name}"'},
     )
+
+
+app.include_router(session_router)
 
 
 @app.get("/api/sample-datasets/{sample_name}")

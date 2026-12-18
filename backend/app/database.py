@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 
+DEFAULT_CLIENT_ID = "default"
+
 _STACK_TABLES = {
     "undo": "manual_undo_stack",
     "redo": "manual_redo_stack",
@@ -39,6 +41,7 @@ class Database:
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
                     session_id TEXT PRIMARY KEY,
+                    client_id TEXT DEFAULT 'default',
                     dataset_name TEXT NOT NULL,
                     original_format TEXT NOT NULL,
                     sheet_name TEXT,
@@ -147,6 +150,11 @@ class Database:
             )
             # Lightweight schema migration for existing SQLite databases
             cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "client_id" not in cols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN client_id TEXT DEFAULT 'default'")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_client_date ON sessions(client_id, upload_date DESC)"
+            )
             if "suggested_questions_json" not in cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN suggested_questions_json TEXT DEFAULT '[]'")
             if "verification_proof_json" not in cols:
@@ -176,17 +184,18 @@ class Database:
 
     def create_session(self, record: Dict[str, Any]) -> None:
         rec = dict(record)
+        rec.setdefault("client_id", DEFAULT_CLIENT_ID)
         rec.setdefault("sheets_json", "[]")
         rec.setdefault("recipe_json", "")
         with self.connect() as conn:
             conn.execute(
                 """
                 INSERT INTO sessions (
-                    session_id, dataset_name, original_format, sheet_name, sheets_json, recipe_json, upload_date,
+                    session_id, client_id, dataset_name, original_format, sheet_name, sheets_json, recipe_json, upload_date,
                     status, stage_index, stage_name, progress_pct,
                     original_rows, original_cols, ai_mode, ai_provider, ai_model, ai_notice
                 ) VALUES (
-                    :session_id, :dataset_name, :original_format, :sheet_name, :sheets_json, :recipe_json, :upload_date,
+                    :session_id, :client_id, :dataset_name, :original_format, :sheet_name, :sheets_json, :recipe_json, :upload_date,
                     :status, :stage_index, :stage_name, :progress_pct,
                     :original_rows, :original_cols, :ai_mode, :ai_provider, :ai_model, :ai_notice
                 )
@@ -202,15 +211,30 @@ class Database:
         with self.connect() as conn:
             conn.execute(f"UPDATE sessions SET {assignments} WHERE session_id = :session_id", fields)
 
-    def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
+    def get_session(self, session_id: str, client_id: str = DEFAULT_CLIENT_ID) -> Optional[Dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ? AND client_id = ?", (session_id, client_id)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_session_internal(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """For background processing and operations after the API has checked ownership."""
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
             return dict(row) if row else None
 
-    def list_sessions(self) -> List[Dict[str, Any]]:
+    def list_sessions(self, client_id: str = DEFAULT_CLIENT_ID) -> List[Dict[str, Any]]:
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM sessions ORDER BY upload_date DESC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM sessions WHERE client_id = ? ORDER BY upload_date DESC", (client_id,)
+            ).fetchall()
             return [dict(r) for r in rows]
+
+    def list_sessions_for_cleanup(self) -> List[Dict[str, Any]]:
+        """Expiry runs across all browsers and only needs the ID and upload time."""
+        with self.connect() as conn:
+            return [dict(r) for r in conn.execute("SELECT session_id, upload_date FROM sessions")]
 
     def delete_session(self, session_id: str) -> None:
         with self.connect() as conn:

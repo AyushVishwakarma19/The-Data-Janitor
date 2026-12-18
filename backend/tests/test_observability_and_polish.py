@@ -76,7 +76,7 @@ def _wait(client: TestClient, session_id: str, timeout: float = 20.0) -> Dict[st
 
 
 def test_sqlite_telemetry_migration_on_legacy_db(tmp_path: Path):
-    """Existing SQLite DB without telemetry_json migrates safely via PRAGMA table_info."""
+    """Legacy sessions survive schema upgrades and stay in the default client history."""
     db_path = tmp_path / "legacy.db"
     conn = sqlite3.connect(str(db_path))
     conn.execute(
@@ -91,6 +91,9 @@ def test_sqlite_telemetry_migration_on_legacy_db(tmp_path: Path):
         )
         """
     )
+    conn.execute(
+        "INSERT INTO sessions VALUES ('legacy01', 'old.csv', 'csv', NULL, '2026-01-01', 'completed')"
+    )
     conn.commit()
     conn.close()
 
@@ -99,6 +102,10 @@ def test_sqlite_telemetry_migration_on_legacy_db(tmp_path: Path):
         cols = {r[1] for r in c.execute("PRAGMA table_info(sessions)").fetchall()}
     assert "telemetry_json" in cols
     assert "verification_proof_json" in cols
+    assert "client_id" in cols
+    assert migrated.get_session("legacy01")["client_id"] == "default"
+    assert migrated.list_sessions("browser-a") == []
+    assert len(Database(db_path).list_sessions()) == 1
 
 
 def test_telemetry_deterministic_overview_and_proof_report(isolated_env):

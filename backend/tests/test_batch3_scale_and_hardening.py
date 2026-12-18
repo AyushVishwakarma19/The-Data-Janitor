@@ -399,6 +399,74 @@ def test_recipe_export_safety_gated_replay_and_parquet_json_exports(isolated_env
         assert grid2["rows"][0]["values"]["full_name"] == "David Kim"
 
 
+def test_anonymous_browser_session_isolation(isolated_env):
+    mgr, db, settings = isolated_env
+    alice = {"X-Client-ID": "browser-a"}
+    bob = {"X-Client-ID": "browser-b"}
+    files = {"file": ("sample.csv", b"id,name\n001,Alice\n002,Bob\n", "text/csv")}
+
+    with TestClient(app) as client:
+        preflight = client.options("/api/sessions", headers={
+            "Origin": settings.cors_origin_list[0],
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "X-Client-ID",
+        })
+        assert preflight.status_code == 200
+        assert "x-client-id" in preflight.headers["access-control-allow-headers"].lower()
+
+        sid = client.post("/api/sessions/upload", files=files, headers=alice).json()["session_id"]
+        path = f"/api/sessions/{sid}"
+        assert db.get_session(sid, "browser-a") is not None
+        assert db.get_session(sid, "browser-b") is None
+        assert db.get_session(sid) is None
+        assert client.get(path + "/status", headers=alice).json()["status"] == "completed"
+        assert client.get("/api/metrics", headers=bob).json()["total_sessions"] == 0
+        assert client.get("/api/sessions").json() == []
+        assert client.get("/api/metrics").json()["total_sessions"] == 0
+
+        other_sid = client.post("/api/upload", files=files, headers=bob).json()["session_id"]
+        for headers, expected in ((alice, sid), (bob, other_sid)):
+            history = client.get("/api/sessions", headers=headers).json()
+            assert [row["session_id"] for row in history] == [expected]
+            assert "client_id" not in history[0]
+            assert client.get("/api/metrics", headers=headers).json()["total_datasets_cleaned"] == 1
+
+        # The query fallback is limited to native browser links and never overrides a header.
+        for suffix in ("", "/status", "/grid"):
+            assert client.get(path + suffix, headers=alice).status_code == 200
+            assert client.get(path + suffix, headers=bob).status_code == 404
+            assert client.get(path + suffix, params={"client_id": "browser-a"}).status_code == 404
+        for suffix in ("/stream", "/export", "/report", "/recipe"):
+            url = path + suffix
+            params = {"client_id": "browser-a"}
+            assert client.get(url, params=params).status_code == 200
+            assert client.get(url, params={"client_id": "browser-b"}).status_code == 404
+            assert client.get(url, headers=bob, params=params).status_code == 404
+            assert client.get(url).status_code == 404
+
+        for suffix, payload in (
+            ("/operations", {"op": "delete_rows", "row_indices": [0]}),
+            ("/undo", None),
+            ("/redo", None),
+            ("/flags/unknown/dismiss", None),
+            ("/abbreviations/dismiss", {"suggestion_id": "example"}),
+            ("/chat", {"question": "What changed?"}),
+        ):
+            response = client.post(path + suffix, headers=bob, json=payload)
+            assert response.status_code == 404
+            assert response.json() == {"detail": "Session not found."}
+
+        assert client.delete(path, headers=bob).status_code == 404
+        assert client.get(path + "/grid", headers=alice).json()["total_rows"] == 2
+        assert client.delete(path, headers=alice).status_code == 200
+        assert client.get("/api/sessions", headers=alice).json() == []
+        assert client.get(f"/api/sessions/{other_sid}", headers=bob).status_code == 200
+
+        db.update_session(other_sid, upload_date=(datetime.now(timezone.utc) - timedelta(hours=80)).isoformat())
+        assert mgr.cleanup_expired_sessions(retention_hours=72) == 1
+        assert db.get_session(other_sid, "browser-b") is None
+
+
 def test_api_token_auth_and_session_retention_ttl(isolated_env):
     mgr, db, settings = isolated_env
 

@@ -39,7 +39,7 @@ except ImportError:
 
 from .ai_provider import AIOrchestrator, collect_ai_telemetry
 from .config import Settings
-from .database import Database
+from .database import DEFAULT_CLIENT_ID, Database
 from .models import (
     AbbreviationSuggestion,
     ChatResponse,
@@ -362,7 +362,7 @@ class SessionManager:
             return 0
         cutoff = datetime.now(timezone.utc) - timedelta(hours=int(hours))
         deleted_count = 0
-        for sess in self.db.list_sessions():
+        for sess in self.db.list_sessions_for_cleanup():
             raw_dt = str(sess.get("upload_date") or "").strip()
             if not raw_dt:
                 continue
@@ -403,7 +403,7 @@ class SessionManager:
         sess: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Dict[str, Any], Optional[str], str, Path]:
         """Return (sess_row, resolved_sheet_name, sqlite_sheet_key, sheet_artifact_dir)."""
-        row = sess or self.db.get_session(session_id)
+        row = sess or self.db.get_session_internal(session_id)
         if not row:
             raise FileNotFoundError(f"Session '{session_id}' not found.")
         primary = row.get("sheet_name")
@@ -463,6 +463,7 @@ class SessionManager:
         raw_bytes: bytes,
         sheets: Optional[List[str]] = None,
         recipe: Optional[CleaningRecipe] = None,
+        client_id: str = DEFAULT_CLIENT_ID,
     ) -> str:
         if not filename:
             raise ValueError("Missing filename.")
@@ -514,6 +515,7 @@ class SessionManager:
         self.db.create_session(
             {
                 "session_id": session_id,
+                "client_id": client_id,
                 "dataset_name": Path(filename).name,
                 "original_format": ext,
                 "sheet_name": primary_sheet,
@@ -977,7 +979,7 @@ class SessionManager:
         sdir = self.session_dir(session_id)
         pipeline_t0 = time.perf_counter()
         try:
-            sess = self.db.get_session(session_id)
+            sess = self.db.get_session_internal(session_id)
             if not sess:
                 raise FileNotFoundError(f"Session '{session_id}' not found.")
             raw_sheets = json.loads(sess.get("sheets_json") or "[]")
@@ -2671,9 +2673,9 @@ class SessionManager:
             "verification_proof": vproof,
         }
 
-    def get_system_metrics(self) -> SystemMetrics:
-        """Compute aggregate observability stats across all stored sessions."""
-        sessions = self.db.list_sessions()
+    def get_system_metrics(self, client_id: str = DEFAULT_CLIENT_ID) -> SystemMetrics:
+        """Compute aggregate observability stats for one browser's sessions."""
+        sessions = self.db.list_sessions(client_id)
         completed = [s for s in sessions if s.get("status") == "completed"]
         total_cleaned = len(completed)
 

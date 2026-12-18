@@ -16,11 +16,46 @@ const METRICS_URL = `${API_BASE}/metrics`;
 // Keep the endpoint label compact in History and About, even with a remote backend.
 export const METRICS_PATH = METRICS_URL.slice(RAW_BASE.length);
 
+const CLIENT_ID_KEY = "dj_client_id";
+let temporaryClientId: string | undefined;
+
+export function getClientId(): string {
+  if (temporaryClientId) return temporaryClientId;
+  try {
+    const stored = localStorage.getItem(CLIENT_ID_KEY)?.trim();
+    if (stored) return stored;
+
+    const id = crypto.randomUUID();
+    localStorage.setItem(CLIENT_ID_KEY, id);
+    return id;
+  } catch {
+    // Storage may be blocked. Keep this page isolated from the shared default ID.
+    temporaryClientId = crypto.randomUUID();
+    return temporaryClientId;
+  }
+}
+
+// Native downloads and EventSource cannot send X-Client-ID headers.
+function sessionLink(
+  sessionId: string,
+  action: "stream" | "export" | "report" | "recipe",
+  format?: string,
+  sheet?: string | null
+): string {
+  const params = new URLSearchParams();
+  if (format) params.set("format", format);
+  if (sheet) params.set("sheet", sheet);
+  params.set("client_id", getClientId());
+  return `${API_BASE}/sessions/${sessionId}/${action}?${params}`;
+}
+
 const inflightOverviewMap = new Map<string, Promise<SessionOverview>>();
 const inflightGridMap = new Map<string, Promise<GridQueryResponse>>();
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const headers = new Headers(init?.headers);
+  headers.set("X-Client-ID", getClientId());
+  const res = await fetch(url, { ...init, headers });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
@@ -71,7 +106,7 @@ export const api = {
   },
 
   streamUrl(sessionId: string): string {
-    return `${API_BASE}/sessions/${sessionId}/stream`;
+    return sessionLink(sessionId, "stream");
   },
 
   getStatus(sessionId: string): Promise<ProcessingStageInfo> {
@@ -84,7 +119,7 @@ export const api = {
 
   getOverview(sessionId: string, sheet?: string | null): Promise<SessionOverview> {
     const qs = sheet ? `?sheet=${encodeURIComponent(sheet)}` : "";
-    const cacheKey = `${sessionId}::${sheet || ""}`;
+    const cacheKey = `${getClientId()}::${sessionId}::${sheet || ""}`;
     const existing = inflightOverviewMap.get(cacheKey);
     if (existing) return existing;
     const req = fetchJson<SessionOverview>(`${API_BASE}/sessions/${sessionId}${qs}`).finally(() => {
@@ -125,12 +160,13 @@ export const api = {
     if (params.sheet) sp.set("sheet", params.sheet);
     const url = `${API_BASE}/sessions/${sessionId}/grid?${sp.toString()}`;
     if (!signal) {
-      const existing = inflightGridMap.get(url);
+      const cacheKey = `${getClientId()}::${url}`;
+      const existing = inflightGridMap.get(cacheKey);
       if (existing) return existing;
       const req = fetchJson<GridQueryResponse>(url).finally(() => {
-        inflightGridMap.delete(url);
+        inflightGridMap.delete(cacheKey);
       });
-      inflightGridMap.set(url, req);
+      inflightGridMap.set(cacheKey, req);
       return req;
     }
     return fetchJson<GridQueryResponse>(url, { signal });
@@ -208,11 +244,7 @@ export const api = {
     format?: "csv" | "xlsx" | "parquet" | "json",
     sheet?: string | null
   ): string {
-    const sp = new URLSearchParams();
-    if (format) sp.set("format", format);
-    if (sheet) sp.set("sheet", sheet);
-    const qs = sp.toString();
-    return `${API_BASE}/sessions/${sessionId}/export${qs ? `?${qs}` : ""}`;
+    return sessionLink(sessionId, "export", format, sheet);
   },
 
   reportUrl(
@@ -220,14 +252,11 @@ export const api = {
     format: "md" | "json" = "md",
     sheet?: string | null
   ): string {
-    const sp = new URLSearchParams({ format });
-    if (sheet) sp.set("sheet", sheet);
-    return `${API_BASE}/sessions/${sessionId}/report?${sp.toString()}`;
+    return sessionLink(sessionId, "report", format, sheet);
   },
 
   recipeUrl(sessionId: string, sheet?: string | null): string {
-    const qs = sheet ? `?sheet=${encodeURIComponent(sheet)}` : "";
-    return `${API_BASE}/sessions/${sessionId}/recipe${qs}`;
+    return sessionLink(sessionId, "recipe", undefined, sheet);
   },
 
   async getRandomSample(): Promise<File> {
