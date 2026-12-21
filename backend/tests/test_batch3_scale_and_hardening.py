@@ -369,6 +369,26 @@ def test_sse_stream_and_multi_sheet_xlsx_inspection_cleaning_export(isolated_env
         assert edit_r.status_code == 200
         assert edit_r.json()["undo_count"] == 1
 
+        # Dismissing a sheet's row and column flags must leave other sheets and cell values intact.
+        _, db, _ = isolated_env
+        issue = {"column": "reason", "issue_type": "needs_review", "message": "Review this value"}
+        db.replace_flagged_issues(sid, [dict(issue, id="order", column="customer", row_index=0)])
+        db.replace_flagged_issues(
+            sid, [dict(issue, id="row", row_index=0), dict(issue, id="column", row_index=None)],
+            sheet_name="Returns",
+        )
+        path = f"/api/sessions/{sid}"
+        assert len(client.get(f"{path}?sheet=Returns").json()["flagged_issues"]) == 2
+        dismissed = client.post(f"{path}/flags/dismiss-all?sheet=Returns")
+        assert dismissed.status_code == 200
+        result = dismissed.json()
+        assert result["active_sheet"] == "Returns"
+        assert result["flagged_issues"] == []
+        assert result["verification_proof"]["residual_issues_count"] == 0
+        assert result["export_summary"]["issues_flagged"] == 0
+        assert client.get(f"{path}/grid?sheet=Returns&filter_mode=flagged").json()["filtered_rows"] == 0
+        assert [f["id"] for f in client.get(path).json()["flagged_issues"]] == ["order"]
+
         # 5. Export multi-sheet XLSX keeps Orders cleaned, Returns cleaned (+ manual edit), AND README intact
         exp_xlsx = client.get(f"/api/sessions/{sid}/export?format=xlsx")
         assert exp_xlsx.status_code == 200
@@ -496,6 +516,7 @@ def test_anonymous_browser_session_isolation(isolated_env):
             ("/undo", None),
             ("/redo", None),
             ("/flags/unknown/dismiss", None),
+            ("/flags/dismiss-all", None),
             ("/abbreviations/dismiss", {"suggestion_id": "example"}),
             ("/chat", {"question": "What changed?"}),
         ):

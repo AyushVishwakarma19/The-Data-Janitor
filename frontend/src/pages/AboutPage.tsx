@@ -73,7 +73,7 @@ const PIPELINE_STAGES = [
     step: "03",
     title: "Plan the Cleanup",
     module: "ai_provider.py",
-    desc: "Use a configured AI provider or local rules. Residual issues can trigger a second pass. An attached JSON recipe replays saved steps through the safety checks.",
+    desc: "Use a configured AI provider or local rules. Residual issues can trigger a second pass. Attach Cleaning Rules (.json) to reuse saved steps with the same safety checks.",
   },
   {
     step: "04",
@@ -262,7 +262,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({ health, onGoToDashboard })
             <div style={{ fontSize: "0.95rem", color: "var(--ink-secondary)", lineHeight: 1.6 }}>
               Edit a cell or replace matching values in a column. Undo or redo edits before
               exporting CSV, XLSX, Parquet or JSON. Download a Markdown or JSON proof report
-              and save the cleaning steps as a reusable JSON recipe.
+              and use Export Rules (.json) to save cleaning rules for future files.
             </div>
             {onGoToDashboard && (
               <button

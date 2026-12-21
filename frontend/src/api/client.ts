@@ -226,6 +226,13 @@ export const api = {
     );
   },
 
+  dismissAllFlags(sessionId: string, sheet?: string | null): Promise<SessionOverview> {
+    const qs = sheet ? `?sheet=${encodeURIComponent(sheet)}` : "";
+    return fetchJson<SessionOverview>(`${API_BASE}/sessions/${sessionId}/flags/dismiss-all${qs}`, {
+      method: "POST",
+    });
+  },
+
   dismissAbbreviation(
     sessionId: string,
     suggestionId: string,

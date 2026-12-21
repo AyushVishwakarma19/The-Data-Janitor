@@ -716,7 +716,7 @@ class SessionManager:
         return CleaningPlan(
             domain=recipe.domain or "tabular",
             dataset_summary=(
-                f"Applied cleaning recipe from '{recipe.dataset_name or 'saved template'}' "
+                f"Applied cleaning rules from '{recipe.dataset_name or 'saved template'}' "
                 f"({len(bound_ops)} matching operations validated via 5-tier safety gate)."
             ),
             column_semantics={},
@@ -775,7 +775,7 @@ class SessionManager:
             if attached_recipe is not None:
                 plan = self._build_recipe_plan(attached_recipe, before_profile)
                 ai_mode = "fallback"
-                ai_notice = "Executed attached cleaning recipe (.json) deterministically through the 5-tier safety gate."
+                ai_notice = "Applied the attached cleaning rules (.json) through the five-tier safety gate."
             else:
                 plan, ai_mode, ai_notice = await self.ai.plan_cleaning(before_profile)
 
@@ -3794,11 +3794,23 @@ class SessionManager:
     def dismiss_flag(
         self, session_id: str, flag_id: str, sheet_name: Optional[str] = None
     ) -> SessionOverview:
-        sess, resolved_sheet, db_key, art_dir = self._resolve_sheet_context(session_id, sheet_name)
+        _, resolved_sheet, _, _ = self._resolve_sheet_context(session_id, sheet_name)
         removed = self.db.delete_flagged_issue(session_id, flag_id)
         if removed is None:
             raise FileNotFoundError(f"Flag '{flag_id}' not found.")
+        return self._refresh_after_flag_dismissal(session_id, resolved_sheet)
 
+    def dismiss_all_flags(
+        self, session_id: str, sheet_name: Optional[str] = None
+    ) -> SessionOverview:
+        _, resolved_sheet, db_key, _ = self._resolve_sheet_context(session_id, sheet_name)
+        self.db.replace_flagged_issues(session_id, [], sheet_name=db_key)
+        return self._refresh_after_flag_dismissal(session_id, resolved_sheet)
+
+    def _refresh_after_flag_dismissal(
+        self, session_id: str, sheet_name: Optional[str]
+    ) -> SessionOverview:
+        sess, resolved_sheet, db_key, art_dir = self._resolve_sheet_context(session_id, sheet_name)
         working = _load_dataframe(art_dir, "working")
         imp_cells = self._load_imputed_cells(session_id, sheet_name=resolved_sheet, sess=sess)
         flags = self.db.get_flagged_issues(session_id, sheet_name=db_key)

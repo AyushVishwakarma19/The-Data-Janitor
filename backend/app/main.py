@@ -217,7 +217,10 @@ async def _handle_dataset_upload(
         try:
             parsed_recipe = CleaningRecipe.model_validate_json(raw_recipe_str)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid cleaning recipe JSON: {exc}") from exc
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid cleaning rules. Choose a JSON file saved with Export Rules (.json).",
+            ) from exc
 
     try:
         session_id = manager.initialize_upload(
@@ -396,6 +399,19 @@ def dismiss_session_flag(
 ) -> SessionOverview:
     try:
         return manager.dismiss_flag(session_id, flag_id, sheet_name=sheet)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@session_router.post("/flags/dismiss-all", response_model=SessionOverview)
+def dismiss_all_session_flags(
+    session_id: str,
+    sheet: Optional[str] = Query(None),
+) -> SessionOverview:
+    try:
+        return manager.dismiss_all_flags(session_id, sheet_name=sheet)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:

@@ -74,6 +74,7 @@ interface QualityDashboardProps {
   mutationBusy?: boolean;
   onApplyOperation?: (payload: ManualOperationPayload) => Promise<void> | void;
   onDismissFlag?: (flagId: string) => Promise<void> | void;
+  onDismissAllFlags?: () => Promise<void> | void;
   onDismissAbbreviation?: (suggestionId: string) => Promise<void> | void;
   onNavigateGrid?: (
     filterMode?: "all" | "missing" | "flagged" | "changed" | "imputed",
@@ -201,6 +202,7 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
   mutationBusy = false,
   onApplyOperation,
   onDismissFlag,
+  onDismissAllFlags,
   onDismissAbbreviation,
   onNavigateGrid,
 }) => {
@@ -947,10 +949,10 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
               download
               className="dj-btn"
               style={{ minHeight: 32, padding: "5px 11px", fontSize: "0.8rem" }}
-              title="Download portable Cleaning Recipe (.json) to replay these validated rules on future files"
+              title="Save cleaning rules as JSON to reuse on matching columns in future files"
             >
               <Sparkles size={13} color="var(--indigo-900)" />
-              Export Recipe (.json)
+              Export Rules (.json)
             </a>
             <a
               href={api.reportUrl(summary.session_id, "md", overview.active_sheet)}
@@ -1081,7 +1083,7 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           <div style={{ padding: 16 }}>
             {flagged_issues.length === 0 ? (
               <div style={{ padding: "20px 10px", textAlign: "center", fontSize: "0.9rem", color: "var(--ink-secondary)" }}>
-                No anomalies or flagged records remain in this dataset.
+                No active flags remain on this sheet.
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1115,6 +1117,23 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
                         </span>
                       );
                     })}
+                    {onDismissAllFlags && (
+                      <button
+                        type="button"
+                        className="dj-btn"
+                        disabled={mutationBusy}
+                        title="Dismiss all flags on this sheet without changing any values"
+                        onClick={() => {
+                          const count = flagged_issues.length;
+                          if (window.confirm(`Dismiss all ${count} flags?`)) {
+                            void onDismissAllFlags();
+                          }
+                        }}
+                        style={{ minHeight: 32, padding: "5px 11px", fontSize: "0.8rem" }}
+                      >
+                        Dismiss All Flags
+                      </button>
+                    )}
                   </div>
                 </div>
 

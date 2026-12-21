@@ -380,7 +380,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 <button
                   type="button"
                   onClick={() => setRecipeFile(null)}
-                  aria-label="Remove cleaning recipe"
+                  aria-label="Remove cleaning rules"
                   style={{ border: "none", background: "transparent", color: "var(--ink-secondary)", cursor: "pointer", padding: 2, display: "inline-flex" }}
                 >
                   <X size={14} />
@@ -392,6 +392,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 disabled={uploading}
                 className="dj-btn"
                 onClick={() => recipeInputRef.current?.click()}
+                title="Apply saved cleaning rules to matching columns in your next upload"
                 style={{
                   width: "100%",
                   padding: "7px 14px",
@@ -400,7 +401,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 }}
               >
                 <FileJson size={14} color="var(--slate-700)" />
-                Attach Cleaning Recipe (.json)
+                Attach Cleaning Rules (.json)
               </button>
             )}
           </div>

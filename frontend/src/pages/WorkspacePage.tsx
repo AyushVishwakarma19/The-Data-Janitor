@@ -159,6 +159,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
       return;
     }
     setSelectedSheet(sheetName);
+    setMutationError(null);
     setPage(1);
     setFilterCol(null);
     setFilterMode("all");
@@ -191,6 +192,9 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
 
   const handleDismissFlag = (flagId: string) =>
     runSessionMutation(() => api.dismissFlag(sessionId, flagId, selectedSheet));
+
+  const handleDismissAllFlags = () =>
+    runSessionMutation(() => api.dismissAllFlags(sessionId, selectedSheet));
 
   const handleDismissAbbreviation = (suggestionId: string) =>
     runSessionMutation(() => api.dismissAbbreviation(sessionId, suggestionId, selectedSheet));
@@ -446,6 +450,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
                   <button
                     key={sName}
                     type="button"
+                    disabled={mutationBusy}
                     onClick={() => handleSelectSheet(sName)}
                     style={{
                       padding: "4px 11px",
@@ -509,11 +514,17 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
             />
           ) : (
             <div className="dj-ide-main-scroll">
+              {mutationError && (
+                <div role="alert" className="dj-badge-attention" style={{ padding: "8px 16px" }}>
+                  {mutationError}
+                </div>
+              )}
               <QualityDashboard
                 overview={overview}
-                mutationBusy={mutationBusy}
+                mutationBusy={mutationBusy || (selectedSheet !== null && selectedSheet !== overview.active_sheet)}
                 onApplyOperation={handleApplyOperation}
                 onDismissFlag={handleDismissFlag}
+                onDismissAllFlags={handleDismissAllFlags}
                 onDismissAbbreviation={handleDismissAbbreviation}
                 onNavigateGrid={(mode, opts) => {
                   const nextMode = mode || "all";

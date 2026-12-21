@@ -76,7 +76,7 @@ The table groups the [registered handlers](backend/app/operations.py) by task.
 ### ✨ Dashboard
 
 - Drop a CSV or XLSX file into the upload area, select worksheets, or click **Try Random Sample (CSV / XLSX)** for rotating synthetic examples.
-- Attach a `.json` recipe to replay rules on matching columns. Recipes skip planning and pass through the same safety gate.
+- Choose **Attach Cleaning Rules (.json)** to reuse saved steps on matching columns. The rules skip planning and pass through the same safety gate.
 - Follow progress in the **Aurora Silk** view. Server-sent events (SSE) stream updates, with polling as a fallback.
 
 ### 🗂️ Workspace
@@ -85,7 +85,8 @@ The table groups the [registered handlers](backend/app/operations.py) by task.
 - Edit a selected cell in the formula bar. Use `Ctrl+Z` to undo a manual edit and `Ctrl+Y` to redo it.
 - Ask the **Verification Assistant** which values were estimated or why a column changed. Answers draw on computed statistics and operation logs.
 - Open **Quality & Audit** to inspect flags, review Pandera checks, and download a Markdown or JSON **Proof Report**.
-- Save a reusable cleaning recipe or export the cleaned data as **CSV**, **XLSX**, **Parquet**, or **JSON**.
+- In **Flagged Records**, use **Dismiss Flag** for one item or confirm **Dismiss All Flags** for the active sheet. Both leave cell values unchanged.
+- Choose **Export Rules (.json)** to save cleaning rules for future files, or export the cleaned data as **CSV**, **XLSX**, **Parquet**, or **JSON**.
 
 ### 📚 History
 
@@ -152,7 +153,7 @@ Follow the pipeline from upload and profiling through planning, execution, and v
 
 - **Local storage.** By default, SQLite stores session history in `./storage/janitor.db`. Original uploads and Parquet snapshots live under `./storage/sessions/`.
 - **External AI processing.** Optional remote planning sends column profiles, including frequent values. Assistant requests may include your question and computed results. Leave all provider keys blank for fully local runs.
-- **Zero-row recipes.** Exported `.json` recipes contain column names, rules, and operation parameters without raw dataset rows.
+- **Cleaning rules.** The exported rules file contains column names and operation parameters without raw dataset rows.
 - **Sensitive information.** Keep `.env` and `storage/` private and out of version control. Both are covered by [`.gitignore`](.gitignore).
 
 ---
@@ -278,10 +279,11 @@ The [FastAPI routes](backend/app/main.py) use the base URL `http://127.0.0.1:800
 | GET | `/sessions/{session_id}/grid` | Search, filter, sort and page through rows. `page_size` defaults to 100 (10–500). |
 | POST | `/sessions/{session_id}/operations` | Edit a cell, replace values, rename a column or delete rows. |
 | POST | `/sessions/{session_id}/undo`, `/sessions/{session_id}/redo` | Reverse or reapply a manual edit. |
-| POST | `/sessions/{session_id}/flags/{flag_id}/dismiss`, `/sessions/{session_id}/abbreviations/dismiss` | Dismiss a flag or an abbreviation suggestion. |
+| POST | `/sessions/{session_id}/flags/{flag_id}/dismiss`, `/sessions/{session_id}/flags/dismiss-all` | Dismiss one flag or all flags on the selected sheet. |
+| POST | `/sessions/{session_id}/abbreviations/dismiss` | Dismiss an abbreviation suggestion. |
 | POST | `/sessions/{session_id}/chat` | Send a `question` to the Verification Assistant. |
 | GET | `/sessions/{session_id}/export` | Download data with `format` set to `csv`, `xlsx`, `parquet` or `json`. |
-| GET | `/sessions/{session_id}/report`, `/sessions/{session_id}/recipe` | Download a Proof Report (`md` or `json`) or a JSON recipe. |
+| GET | `/sessions/{session_id}/report`, `/sessions/{session_id}/recipe` | Download a Proof Report (`md` or `json`) or reusable cleaning rules (`json`). |
 | DELETE | `/sessions/{session_id}` | Remove the session and its stored files. |
 
 </details>
