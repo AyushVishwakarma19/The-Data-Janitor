@@ -1,10 +1,8 @@
 # The Data Janitor
 
-> **Clean a CSV or Excel workbook and see which values changed, which were estimated, and why.**
+> **Clean and review CSV and Excel files in one workspace.**
 
-The Data Janitor profiles your spreadsheet and applies deterministic Python operations to a working copy. It keeps the original so you can compare values, inspect estimates, and review the reasons for each cleaning step before exporting.
-
-You can run the entire workflow locally. If you enable AI, a provider can suggest a cleaning plan. The local planner takes over automatically when no provider is available, and the same safety checks apply to both paths.
+You can run The Data Janitor entirely on your machine or let an AI provider suggest a cleaning plan. If no provider is available, the local planner takes over. Both paths use the same safety checks.
 
 ## Live Demo
 
@@ -13,6 +11,16 @@ You can run the entire workflow locally. If you enable AI, a provider can sugges
 - [**GitHub Repo**](https://github.com/AyushVishwakarma19/The-Data-Janitor)
 
 > *The free Render backend sleeps after about 15 minutes of inactivity. The first request after that may take 30–50 seconds to wake it up. Each browser automatically gets its own isolated History through an anonymous `X-Client-ID` stored in `localStorage`.*
+
+---
+
+## Why I Built This (The Problem)
+
+Inconsistent dates, duplicate rows, typos, and missing values make manual cleanup slow and error-prone.
+One-off scripts can break when formats change, and black-box AI can silently overwrite values without showing which ones it estimated.
+
+I built **The Data Janitor** to run deterministic Python rules on a copy, preserve the original, and leave outliers untouched for human review. You can inspect `Modified`, `Estimated`, and `Flagged` cells in the grid.
+Export the result as CSV, XLSX, Parquet, or JSON. Reuse **Cleaning Rules** on the next file and audit this run with a **Proof Report**.
 
 ---
 
