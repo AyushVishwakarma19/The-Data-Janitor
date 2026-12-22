@@ -19,6 +19,7 @@ interface DashboardPageProps {
   ) => Promise<void>;
 }
 
+const STEP_GAP = 18;
 const TIMELINE = [
   {
     step: "01",
@@ -169,20 +170,22 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           </div>
 
           {/* Connected Vertical Sequence */}
-          <div style={{ position: "relative", paddingLeft: 42, display: "flex", flexDirection: "column", gap: 18 }}>
-            <div
-              aria-hidden="true"
-              style={{
-                position: "absolute",
-                left: 14,
-                top: 10,
-                bottom: 10,
-                width: 1.5,
-                background: "var(--border-strong)",
-              }}
-            />
-            {TIMELINE.map((item) => (
+          <div style={{ position: "relative", paddingLeft: 42, display: "flex", flexDirection: "column", gap: STEP_GAP }}>
+            {TIMELINE.map((item, index) => (
               <div key={item.step} style={{ position: "relative" }}>
+                {index < TIMELINE.length - 1 && (
+                  <div
+                    aria-hidden="true"
+                    style={{
+                      position: "absolute",
+                      left: -28,
+                      top: 15,
+                      height: `calc(100% + ${STEP_GAP}px)`,
+                      width: 1.5,
+                      background: "var(--border-strong)",
+                    }}
+                  />
+                )}
                 <span
                   style={{
                     position: "absolute",
