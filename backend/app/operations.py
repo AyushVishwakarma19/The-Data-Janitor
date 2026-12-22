@@ -1893,6 +1893,37 @@ def _op_cap_outliers(ctx: OperationContext, op: PlannedOperation) -> OperationLo
     )
 
 
+def _manual_value(df: pd.DataFrame, col: str, value: Any) -> Any:
+    """Coerce a manual entry once, preserving typed values in other rows."""
+    if value is None:
+        return np.nan
+    if pd.api.types.is_bool_dtype(df[col]):
+        token = normalize_boolean_token(value)
+        if token in BOOL_TOKENS:
+            return BOOL_TOKENS[token]
+    elif pd.api.types.is_numeric_dtype(df[col]):
+        text = str(value).replace(",", "").strip()
+        try:
+            number = float(text)
+        except ValueError:
+            pass
+        else:
+            if not np.isfinite(number):
+                raise ValueError("Enter a finite number or clear the cell.")
+            if pd.api.types.is_integer_dtype(df[col]):
+                if number.is_integer():
+                    return int(text) if re.fullmatch(r"[+-]?\d+", text) else int(number)
+                if (df[col].abs() > 2**53).any():
+                    raise ValueError("A decimal would lose precision in other rows of this column.")
+                df[col] = df[col].astype("Float64")
+            return number
+    else:
+        return value
+    # Preserve explicit text overrides in otherwise typed columns.
+    df[col] = df[col].astype(object)
+    return value
+
+
 def _op_set_cell_value(ctx: OperationContext, op: PlannedOperation) -> OperationLogEntry:
     cols = _resolve_columns(ctx.df, op.target_columns)
     row_idx = op.params.get("row_index")
@@ -1916,17 +1947,9 @@ def _op_set_cell_value(ctx: OperationContext, op: PlannedOperation) -> Operation
     label_idx = ctx.df.index[pos_idx]
 
     old_val = ctx.df.at[label_idx, col]
-    # Coerce value if column is numeric/bool
-    coerced_val = new_val
-    if new_val is None or (isinstance(new_val, str) and new_val.strip().lower() in {"null", "none", "nan", ""}):
-        coerced_val = np.nan
-    elif pd.api.types.is_numeric_dtype(ctx.df[col]):
-        try:
-            num = float(str(new_val).replace(",", "").strip())
-            coerced_val = int(num) if pd.api.types.is_integer_dtype(ctx.df[col]) and num.is_integer() else num
-        except ValueError:
-            # Allow user override if explicitly setting text; cast column to object
-            ctx.df[col] = ctx.df[col].astype(object)
+    if isinstance(new_val, str) and new_val.strip().lower() in {"null", "none", "nan", ""}:
+        new_val = None
+    coerced_val = _manual_value(ctx.df, col, new_val)
 
     ctx.df.at[label_idx, col] = coerced_val
     if col in ctx.imputed_cells:
@@ -1959,32 +1982,29 @@ def _op_replace_values(ctx: OperationContext, op: PlannedOperation) -> Operation
 
     for col in cols:
         target_indices = row_indices if row_indices is not None else ctx.df.index
+        # Read matches from the original dtype even if the first edit widens the column.
+        source = ctx.df[col].copy()
         for idx in target_indices:
             if idx not in ctx.df.index:
                 continue
-            cur = ctx.df.at[idx, col]
+            cur = source.at[idx]
             match = False
             if old_val is None:
                 match = pd.isna(cur)
             elif pd.notna(cur):
-                if case_sensitive:
+                if isinstance(old_val, (int, float)) and pd.api.types.is_numeric_dtype(source):
+                    match = cur == old_val
+                elif case_sensitive:
                     match = str(cur) == str(old_val)
                 else:
                     match = str(cur).strip().lower() == str(old_val).strip().lower()
             if match:
                 affected += 1
+                replacement = _manual_value(ctx.df, col, new_val)
                 if len(before_samples) < 5:
                     before_samples.append(to_json_safe(cur))
-                    after_samples.append(to_json_safe(new_val))
-                if new_val is not None and pd.api.types.is_numeric_dtype(ctx.df[col]):
-                    try:
-                        num = float(new_val)
-                        ctx.df.at[idx, col] = int(num) if pd.api.types.is_integer_dtype(ctx.df[col]) and num.is_integer() else num
-                    except (ValueError, TypeError):
-                        ctx.df[col] = ctx.df[col].astype(object)
-                        ctx.df.at[idx, col] = new_val
-                else:
-                    ctx.df.at[idx, col] = np.nan if new_val is None else new_val
+                    after_samples.append(to_json_safe(replacement))
+                ctx.df.at[idx, col] = replacement
                 if col in ctx.imputed_cells:
                     ctx.imputed_cells[col].pop(str(idx), None)
 

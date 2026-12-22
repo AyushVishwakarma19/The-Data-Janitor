@@ -87,12 +87,32 @@ def _split_col_field(raw_col: Any) -> List[str]:
 
 def _flag_matches_column(flag: Dict[str, Any], col_name: str) -> bool:
     low = col_name.strip().lower()
-    return low in _split_col_field(flag.get("column"))
+    field = str(flag.get("column") or "").strip().lower()
+    # Only a held operation can list multiple targets. Cell flags have one exact header.
+    return low == field or (
+        str(flag.get("issue_type", "")).startswith("safety_") and low in _split_col_field(field)
+    )
 
 
-def _log_matches_column(log: Dict[str, Any], col_name: str) -> bool:
-    low = col_name.strip().lower()
-    return low in _split_col_field(log.get("affected_column"))
+def _logs_by_column(
+    logs: List[Dict[str, Any]], columns: List[str]
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Follow active renames backwards without rewriting the historical proof log."""
+    names = {name.lower(): name for name in columns}
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for entry in reversed(logs):
+        field = str(entry.get("affected_column") or "").lower()
+        # A single, exact header may itself contain a comma.
+        targets = [field] if field in names else _split_col_field(field)
+        for target in targets:
+            if target in names:
+                grouped.setdefault(names[target], []).append(entry)
+        if (entry.get("operation") == "rename_column" and field in names
+                and entry.get("status") in {"applied", "user_edit"} and entry.get("before_samples")):
+            names[str(entry["before_samples"][0]).lower()] = names.pop(field)
+    for entries in grouped.values():
+        entries.reverse()
+    return grouped
 
 
 def _values_differ_for_audit(raw_v: Any, clean_v: Any) -> bool:
@@ -216,20 +236,20 @@ def _build_column_audit(
         missing_pct = round(remaining_missing / max(len(df_clean), 1) * 100.0, 2)
         disposition_label = "Cleaned"
 
+    history = _logs_by_column(operation_logs, list(df_clean.columns)).get(col, [])
     col_ops = [
-        l for l in operation_logs
-        if _log_matches_column(l, col)
-        and l.get("status") in {"applied", "user_edit"}
+        l for l in history
+        if l.get("status") in {"applied", "user_edit"}
         and int(l.get("affected_count") or 0) > 0
     ]
     held_ops = [
-        l for l in operation_logs
-        if _log_matches_column(l, col) and l.get("status") == "flagged"
+        l for l in history
+        if l.get("status") == "flagged"
         and l.get("operation") not in {"flag_outliers", "flag_near_duplicates", "flag_multivariate_anomalies", "validate_cross_column_rules"}
     ]
     col_flags = [f for f in flagged_issues if _flag_matches_column(f, col)]
 
-    non_impute_ops = [l for l in col_ops if l.get("operation") != "impute_missing"]
+    non_impute_ops = [l for l in col_ops if l.get("operation") not in {"impute_missing", "rename_column"}]
     standardized_count = sum(int(l.get("affected_count") or 0) for l in non_impute_ops)
     was_modified = bool(col_ops) or imputed_count > 0
 
@@ -244,6 +264,9 @@ def _build_column_audit(
         verdict = f"**No changes were needed for `{col}`** — all {observed_count:,} values were already clean and kept untouched."
 
     bullets: List[str] = []
+    for entry in col_ops:
+        if entry.get("operation") == "rename_column" and entry.get("before_samples"):
+            bullets.append(f"- Renamed `{entry['before_samples'][0]}` to `{entry['affected_column']}`.")
     if non_impute_ops:
         op_parts: List[str] = []
         for l in non_impute_ops:
@@ -260,21 +283,16 @@ def _build_column_audit(
     if imputed_count > 0:
         method_str = ", ".join(imputed_methods) if imputed_methods else "statistical estimation"
         bullets.append(
-            f"- **Real vs. Estimated:** {observed_count:,} original observed value(s) preserved untouched; "
+            f"- **Real vs. Estimated:** {observed_count:,} populated value(s) without an estimate marker, "
             f"{imputed_count:,} missing cell(s) filled via `{method_str}`."
         )
     else:
         bullets.append(
-            f"- **Real vs. Estimated:** All {observed_count:,} populated value(s) are your original observed data (0 cells guessed or estimated)."
+            f"- **Real vs. Estimated:** {observed_count:,} populated value(s), 0 estimated cells."
         )
 
     if remaining_missing > 0:
-        reason_miss = (
-            "because >45% of the column was blank"
-            if missing_pct >= 45.0
-            else "to avoid fabricating sensitive, date, or non-numeric data"
-        )
-        bullets.append(f"- **Preserved Blank Cells:** {remaining_missing:,} cell(s) ({missing_pct}%) left empty intentionally {reason_miss}.")
+        bullets.append(f"- **Blank Cells:** {remaining_missing:,} cell(s) ({missing_pct}%) are currently empty.")
 
     if col_flags:
         cat_counts: Dict[str, int] = {}
@@ -329,6 +347,7 @@ def _build_column_audit(
 def _build_flag_explanation(
     flagged_issues: List[Dict[str, Any]],
     col: Optional[str] = None,
+    safe_to_export: bool = True,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], str]:
     """Group flagged issues into plain-English user categories with row numbers and examples."""
     scoped = [f for f in flagged_issues if not col or _flag_matches_column(f, col)]
@@ -337,7 +356,7 @@ def _build_flag_explanation(
         return (
             {"metric": "flag_explanation", "column": col, "total_flags": 0, "by_category": {}, "groups": []},
             None,
-            f"**No rows or columns are flagged{scope_txt}.** Every checked rule passed cleanly with nothing requiring manual review.",
+            f"**No active flags remain{scope_txt}.**",
         )
 
     by_category: Dict[str, List[Dict[str, Any]]] = {
@@ -351,7 +370,7 @@ def _build_flag_explanation(
     # Group items by (category, column, issue_type) for crisp readable explanation
     groups_summary: List[Dict[str, Any]] = []
     lines: List[str] = [
-        f"**{len(scoped):,} item(s) were flagged{scope_txt} for transparency — none of them were deleted or altered.**"
+        f"**{len(scoped):,} active flag(s){scope_txt}.**"
     ]
 
     for cat_key in ("needs_review", "kept_as_is", "protected_skip"):
@@ -388,7 +407,9 @@ def _build_flag_explanation(
             )
 
     action_cnt = len(by_category["needs_review"])
-    if action_cnt > 0:
+    if not safe_to_export:
+        lines.append("Check the blockers in Quality & Audit before exporting.")
+    elif action_cnt > 0:
         lines.append(
             f"\n*Your file is safe to export now. Review the {action_cnt:,} 'Needs Your Review' item(s) in the grid or Excel if you want to correct typos; 'Unusual Values Kept Safe' and 'Skipped to Protect Accuracy' entries were preserved intentionally.*"
         )
@@ -402,7 +423,7 @@ def _build_flag_explanation(
         "action_needed_count": action_cnt,
         "by_category": {k: len(v) for k, v in by_category.items()},
         "groups": groups_summary,
-        "safe_to_export": True,
+        "safe_to_export": safe_to_export,
     }
     return res, None, "\n".join(lines)
 
@@ -447,12 +468,12 @@ def _build_provenance_summary(
 
     if total_imputed == 0:
         headline = (
-            f"**None of your data was guessed — all {total_observed:,} populated cells are 100% original observed values.**"
+            f"**No estimates remain among the {total_observed:,} populated cells.**"
         )
     else:
         headline = (
             f"**{total_imputed:,} cell(s) were statistically estimated across {len(imputed_cols)} column(s), "
-            f"while {total_observed:,} populated cells are your original observed data.**"
+            f"while {total_observed:,} populated cells have no estimate marker.**"
         )
 
     bullets: List[str] = []
@@ -460,11 +481,11 @@ def _build_provenance_summary(
         methods = ", ".join(d.get("imputed_methods") or ["statistical"])
         bullets.append(
             f"- **`{d['column']}` (Estimated):** {int(d['imputed_count']):,} missing cell(s) filled via `{methods}` "
-            f"({int(d['observed_count']):,} original observed values kept untouched)."
+            f"({int(d['observed_count']):,} other populated cells)."
         )
     for d in preserved_blank_cols:
         bullets.append(
-            f"- **`{d['column']}` (Kept Blank):** {int(d['remaining_missing']):,} missing cell(s) ({d.get('missing_pct', 0)}%) left empty intentionally so IDs, dates, contacts, or sparse data are never fabricated."
+            f"- **`{d['column']}` (Blank):** {int(d['remaining_missing']):,} missing cell(s) ({d.get('missing_pct', 0)}%)."
         )
     if not bullets:
         bullets.append("- Every column is complete with zero guessed or missing cells.")
@@ -503,7 +524,6 @@ def _build_changes_summary(
         l for l in operation_logs
         if l.get("status") in {"applied", "user_edit"} and int(l.get("affected_count") or 0) > 0
     ]
-    flagged_logs = [l for l in operation_logs if l.get("status") == "flagged"]
     score_before = float((before_quality or {}).get("data_quality_score") or 0.0)
     score_after = float((after_quality or {}).get("data_quality_score") or 0.0)
     lift = round(score_after - score_before, 1)
@@ -523,7 +543,7 @@ def _build_changes_summary(
 
     structural_ops = {
         "detect_header_offset", "strip_summary_footer", "repair_mojibake_ftfy",
-        "flatten_multilevel_headers", "drop_empty_rows", "drop_empty_columns",
+        "flatten_multilevel_headers", "drop_empty_rows", "drop_empty_columns", "rename_column",
         "drop_unnamed_index_columns", "remove_exact_duplicates", "deduplicate_by_id", "delete_rows",
     }
     structural = [l for l in applied if l.get("operation") in structural_ops]
@@ -531,7 +551,7 @@ def _build_changes_summary(
 
     if applied:
         lead = (
-            f"**Cleaned {len(applied)} step(s) — Quality Score improved from {score_before} to {score_after}/100 ({lift:+.1f} pts).**"
+            f"**Applied {len(applied)} step(s) — Quality Score went from {score_before} to {score_after}/100 ({lift:+.1f} pts).**"
         )
     else:
         lead = (
@@ -541,7 +561,7 @@ def _build_changes_summary(
     bullets: List[str] = []
     if rows_removed > 0:
         bullets.append(
-            f"- **Rows Removed ({orig_rows:,} → {exp_rows:,}):** Removed {rows_removed:,} non-data or exact duplicate row(s) (no unique records deleted)."
+            f"- **Rows Removed ({orig_rows:,} → {exp_rows:,}):** Removed {rows_removed:,} row(s). See the operations log for details."
         )
     else:
         bullets.append(f"- **Rows Preserved:** All {exp_rows:,} rows were kept (0 rows deleted).")
@@ -563,7 +583,8 @@ def _build_changes_summary(
     res = {
         "metric": metric_name,
         "applied": applied,
-        "flagged": flagged_logs,
+        "flagged": flagged_issues,
+        "flagged_count": len(flagged_issues),
         "score_before": score_before,
         "score_after": score_after,
         "original_rows": orig_rows,
@@ -630,7 +651,9 @@ def execute_stat_query(
         return _build_column_audit(df, resolved_col, df_raw, logs, flags, disps, imp_map)
 
     if metric == "flag_explanation":
-        return _build_flag_explanation(flags, col=col)
+        return _build_flag_explanation(
+            flags, col=col, safe_to_export=(export_summary or {}).get("cleaning_status") != "action_needed"
+        )
 
     if metric == "provenance_summary":
         return _build_provenance_summary(df, disps, imp_map, col=col)
@@ -858,23 +881,27 @@ def execute_stat_query(
             blockers.append(f"{dups_rem:,} exact duplicate row(s) remain")
         if mismatch_rem > 0:
             blockers.append(f"{mismatch_rem} type mismatch column(s) remain")
+        if any(f.get("issue_type") == "mixed_currencies" for f in flags):
+            blockers.append("Mixed currencies require review")
+        if df.empty:
+            blockers.append("No rows remain to export")
 
         bi_ready = not blockers and mismatch_rem == 0
         sql_ready = not blockers and schema_ok
         ml_ready = not blockers and miss_cells == 0 and needs_review_cnt == 0
 
         if blockers:
-            verdict = "**No — action is needed before downstream loading** because a schema or type blocker remains."
-        elif needs_review_cnt > 0 or miss_cells > 0:
+            verdict = "**Resolve the blocking issues below before using this dataset.**"
+        elif flags or miss_cells > 0 or imp_cnt > 0:
             verdict = "**Yes — this dataset is ready to export for Excel, Power BI, and SQL**, with minor items noted below for optional review or ML prep."
         else:
             verdict = "**Yes — this dataset is clean, verified, and ready for Excel, Power BI, SQL, and ML.**"
 
         contract_note = f" ({checks_passed}/{checks_total} Pandera checks passed)" if checks_total else ""
         notes = [
-            f"- **Excel / Power BI / CSV Export:** {'Ready to use immediately' if bi_ready else 'Fix schema blockers first'} — 0 exact duplicates and {mismatch_rem} type mismatch columns.",
+            f"- **Excel / Power BI / CSV Export:** {'Ready to use immediately' if bi_ready else 'Resolve blockers first'} — {dups_rem:,} exact duplicates and {mismatch_rem} type mismatch columns.",
             f"- **SQL / Schema Contract:** {'Passed' if sql_ready else 'Violations detected'}{contract_note}.",
-            f"- **ML / Statistical Modeling:** {'Fully populated & clean' if ml_ready else f'{miss_cells:,} blank cell(s) preserved intentionally, {imp_cnt:,} statistically estimated cell(s), {needs_review_cnt:,} item(s) needing review'}.",
+            f"- **ML / Statistical Modeling:** {miss_cells:,} blank cell(s), {imp_cnt:,} statistically estimated cell(s), {needs_review_cnt:,} item(s) needing review.",
         ]
         if flags:
             notes.append(
@@ -918,7 +945,6 @@ def build_schema_suggestions(
     column_dispositions: Optional[List[Dict[str, Any]]] = None,
 ) -> List[str]:
     """Generate 4 tailored starter questions grounded in what actually happened in this dataset."""
-    col_names = {c.name.lower(): c.name for c in profile.columns}
     suggestions: List[str] = []
 
     # 1. Most-modified column from actual execution logs (or structural summary if no single-col edits)
@@ -927,16 +953,14 @@ def build_schema_suggestions(
             "flag_outliers", "flag_near_duplicates", "flag_multivariate_anomalies", "validate_cross_column_rules"
         }
         col_mod_counts: Dict[str, int] = {}
-        for l in operation_logs:
-            if l.get("status") not in {"applied", "user_edit"} or l.get("operation") in non_flag_ops:
-                continue
-            cnt = int(l.get("affected_count") or 0)
-            if cnt <= 0:
-                continue
-            for part in _split_col_field(l.get("affected_column")):
-                if part in col_names:
-                    canon = col_names[part]
-                    col_mod_counts[canon] = col_mod_counts.get(canon, 0) + cnt
+        by_column = _logs_by_column(operation_logs, [c.name for c in profile.columns])
+        for name, entries in by_column.items():
+            count = sum(
+                int(entry.get("affected_count") or 0) for entry in entries
+                if entry.get("status") in {"applied", "user_edit"} and entry.get("operation") not in non_flag_ops
+            )
+            if count > 0:
+                col_mod_counts[name] = count
         if col_mod_counts:
             most_modified_col = max(col_mod_counts.items(), key=lambda kv: kv[1])[0]
             suggestions.append(f"What changed in {most_modified_col}?")

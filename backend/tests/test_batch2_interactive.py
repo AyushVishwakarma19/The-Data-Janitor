@@ -255,6 +255,50 @@ def test_manual_operations_delta_undo_redo_and_pandera_refresh(isolated_env):
         assert r_redeleted.json()["summary"]["cleaned_rows"] == 26
 
 
+def test_edit_resolves_only_the_changed_cell_flag_and_undo_restores_it(isolated_env):
+    # Deduplication puts input row 22 at working row 20.
+    raw = "sku,quantity,unit_price\n" + "".join(
+        f"SKU-{i},{-4 if i == 20 else 100 + i},{5254.55 if i == 2 else 20 + i}\n"
+        for i in [1, 2, 1, 2, *range(3, 26)]
+    )
+    with TestClient(app) as client:
+        upload = client.post(
+            "/api/sessions/upload", files={"file": ("warehouse_inventory.csv", raw.encode(), "text/csv")}
+        )
+        sid = upload.json()["session_id"]
+        assert _wait(client, sid)["status"] == "completed"
+        path = f"/api/sessions/{sid}"
+        original = client.get(path).json()["flagged_issues"]
+        assert len(original) == 2
+        quantity = next(f for f in original if f["column"] == "quantity")
+        price = next(f for f in original if f["column"] == "unit_price")
+        edit = {"op": "set_cell_value", "row_index": 19, "column": "quantity", "value": "-4.0"}
+        assert client.post(path + "/operations", json=edit).json()["flagged_issues"] == original
+
+        def check(overview, expected_flags, expected_quantity):
+            assert overview["flagged_issues"] == expected_flags
+            assert overview["verification_proof"]["residual_issues_count"] == len(expected_flags)
+            assert overview["export_summary"]["issues_flagged"] == len(expected_flags)
+            grid = client.get(path + "/grid").json()
+            assert grid["filter_counts"]["flagged"] == len(expected_flags)
+            row = grid["rows"][19]
+            assert row["values"]["quantity"] == expected_quantity
+            assert row["original_values"]["quantity"] == "-4"
+            assert "quantity" in row["changed_columns"]
+            assert ("quantity" in row["flagged_columns"]) == (quantity in expected_flags)
+
+        edit["value"] = "7"
+        check(client.post(path + "/operations", json=edit).json(), [price], 7)
+        check(client.post(path + "/undo").json(), original, -4)
+        check(client.post(path + "/redo").json(), [price], 7)
+        # Undo must not bring back a different flag dismissed after the edit.
+        assert client.post(f"{path}/flags/{price['id']}/dismiss").status_code == 200
+        check(client.post(path + "/undo").json(), [quantity], -4)
+        assert client.post(path + "/flags/dismiss-all").status_code == 200
+        check(client.post(path + "/redo").json(), [], 7)
+        check(client.post(path + "/undo").json(), [], -4)
+
+
 def test_dismiss_flag_preserves_data_and_updates_contract(isolated_env):
     rows = [
         "emp_id,salary",

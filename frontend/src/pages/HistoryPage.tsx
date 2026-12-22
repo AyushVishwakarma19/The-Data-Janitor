@@ -15,6 +15,8 @@ import type { SessionOverview, SessionSummary, SystemMetrics } from "../types";
 
 interface HistoryPageProps {
   sessions: SessionSummary[];
+  error: string | null;
+  onRefresh: () => void;
   onOpenSession: (sessionId: string) => void;
   onDeleteSession: (sessionId: string) => Promise<void>;
 }
@@ -43,12 +45,14 @@ function formatSessionResultLabel(s: SessionSummary): { label: string; cls: stri
 
 export const HistoryPage: React.FC<HistoryPageProps> = ({
   sessions,
+  error,
+  onRefresh,
   onOpenSession,
   onDeleteSession,
 }) => {
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(sessions[0]?.session_id ?? null);
-  const [overviewCache, setOverviewCache] = useState<Record<string, SessionOverview>>({});
+  const [overview, setOverview] = useState<SessionOverview | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
   const [showProviders, setShowProviders] = useState(false);
@@ -60,7 +64,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
       .then((m) => {
         if (!cancelled) setMetrics(m);
       })
-      .catch(() => null);
+      .catch(() => { if (!cancelled) setMetrics(null); });
     return () => {
       cancelled = true;
     };
@@ -82,7 +86,11 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
 
   useEffect(() => {
     const id = activeDetail?.session_id;
-    if (!id || activeDetail?.status !== "completed" || overviewCache[id]) return;
+    setOverview(null);
+    if (!id || activeDetail?.status !== "completed") {
+      setLoadingOverview(false);
+      return;
+    }
 
     let cancelled = false;
     setLoadingOverview(true);
@@ -90,7 +98,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
       .getOverview(id)
       .then((ov) => {
         if (!cancelled) {
-          setOverviewCache((prev) => ({ ...prev, [id]: ov }));
+          setOverview(ov);
         }
       })
       .catch(() => {
@@ -100,12 +108,10 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
         if (!cancelled) setLoadingOverview(false);
       });
 
-    const providerEntries = Object.entries(metrics?.provider_breakdown || {});
-
-  return () => {
+    return () => {
       cancelled = true;
     };
-  }, [activeDetail?.session_id, activeDetail?.status, overviewCache]);
+  }, [activeDetail?.session_id, activeDetail?.status, sessions]);
 
   const completed = sessions.filter((s) => s.status === "completed");
   const avgGain =
@@ -119,7 +125,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
       : "0.0";
   const totalRows = completed.reduce((acc, s) => acc + s.cleaned_rows, 0);
 
-  const activeOverview = activeDetail ? overviewCache[activeDetail.session_id] : undefined;
+  const activeOverview = overview?.summary.session_id === activeDetail?.session_id ? overview : null;
   const activeExport = activeOverview?.export_summary;
   const activeDelta = activeDetail
     ? Number((activeDetail.quality_score_after - activeDetail.quality_score_before).toFixed(1))
@@ -159,7 +165,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 22, flexWrap: "wrap" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
               <div>
                 <div style={{ fontSize: "0.74rem", color: "var(--ink-secondary)", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>
                   Sessions
@@ -183,7 +189,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                   Avg Score Gain
                 </div>
                 <div style={{ fontFamily: "var(--font-mono)", fontWeight: 700, fontSize: "1.22rem", color: "var(--slate-700)" }}>
-                  +{avgGain}
+                  {Number(avgGain) >= 0 ? "+" : ""}{avgGain}
                 </div>
               </div>
             </div>
@@ -254,7 +260,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                 style={{ minHeight: 30, padding: "4px 10px", fontSize: "0.78rem", fontWeight: 600 }}
               >
                 {showProviders ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                <span>Provider Breakdown ({providerEntries.length})</span>
+                <span>Planning Modes ({providerEntries.length})</span>
               </button>
             </div>
 
@@ -276,7 +282,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                   Avg Quality Lift
                 </div>
                 <div style={{ fontFamily: "var(--font-mono)", fontSize: "1.22rem", fontWeight: 700, color: "var(--indigo-900)" }}>
-                  +{metrics.average_quality_score_lift.toFixed(1)} pts
+                  {metrics.average_quality_score_lift >= 0 ? "+" : ""}{metrics.average_quality_score_lift.toFixed(1)} pts
                 </div>
                 <div style={{ fontSize: "0.76rem", color: "var(--ink-secondary)" }}>
                   mean quality score gain
@@ -334,7 +340,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                 }}
               >
                 <span style={{ fontSize: "0.77rem", fontWeight: 700, color: "var(--ink-secondary)", marginRight: 4 }}>
-                  Provider Distribution:
+                  Planning Modes
                 </span>
                 {providerEntries.length === 0 ? (
                   <span style={{ fontSize: "0.78rem", color: "var(--ink-muted)" }}>
@@ -347,7 +353,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                       className="dj-badge dj-badge-neutral"
                       style={{ fontFamily: "var(--font-mono)", fontSize: "0.75rem" }}
                     >
-                      {provider === "local_deterministic:fallback" ? "Deterministic Fallback" : provider}:{" "}
+                      {provider === "fallback" ? "Local or saved rules" : provider === "ai" ? "AI" : provider}{" "}
                       <strong>{count.toLocaleString()}</strong>
                     </span>
                   ))
@@ -357,7 +363,12 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
           </div>
         )}
 
-        {filtered.length === 0 ? (
+        {error && (
+          <div role="alert">
+            {error} <button type="button" className="dj-btn" onClick={onRefresh}>Refresh History</button>
+          </div>
+        )}
+        {error && !sessions.length ? null : filtered.length === 0 ? (
           <div className="dj-surface-paper" style={{ padding: "56px 24px", textAlign: "center" }}>
             <BrandLogo size={40} />
             <h3 style={{ margin: "14px 0 6px", fontSize: "1.12rem", color: "var(--ink-primary)" }}>
@@ -397,9 +408,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                     const badge = formatSessionResultLabel(s);
                     const isSel = activeDetail?.session_id === s.session_id;
                     const isLast = idx === filtered.length - 1;
-                    const providerEntries = Object.entries(metrics?.provider_breakdown || {});
-
-  return (
+                    return (
                       <tr
                         key={s.session_id}
                         onClick={() => setSelectedId(s.session_id)}
@@ -415,6 +424,9 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                             <FileSpreadsheet size={16} color="var(--indigo-900)" />
                             {s.dataset_name}
                           </span>
+                          {(s.sheets?.length ?? 0) > 1 && (
+                            <div style={{ fontSize: "0.78rem", fontWeight: 500 }}>Summary for {s.sheet_name}</div>
+                          )}
                         </td>
                         <td style={{ padding: "13px 12px" }}>
                           <span className="dj-badge dj-badge-slate" style={{ fontFamily: "var(--font-mono)" }}>
@@ -444,6 +456,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                               className="dj-btn dj-btn-primary"
                               style={{ minHeight: 32, padding: "5px 12px", fontSize: "0.82rem" }}
                               onClick={() => onOpenSession(s.session_id)}
+                              disabled={s.status !== "completed"}
                             >
                               <ExternalLink size={13} />
                               Open
@@ -464,6 +477,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                               className="dj-btn"
                               style={{ minHeight: 32, padding: "5px 9px", color: "var(--ink-secondary)" }}
                               onClick={() => onDeleteSession(s.session_id)}
+                              disabled={s.status === "processing" || s.status === "queued"}
                               title="Delete session"
                             >
                               <Trash2 size={14} />
@@ -478,7 +492,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
             </div>
 
             {/* Clean, Plain-English Selected Session Summary */}
-            {activeDetail && (
+            {activeDetail?.status === "completed" && (
               <section
                 aria-label="Selected dataset summary"
                 style={{
@@ -486,6 +500,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                   border: "1px solid var(--border-strong)",
                   borderRadius: 8,
                   padding: "24px 26px",
+                  overflowWrap: "anywhere",
                   display: "flex",
                   flexDirection: "column",
                   gap: 20,
@@ -518,7 +533,8 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                       </span>
                     </div>
                     <div style={{ fontSize: "0.86rem", color: "var(--ink-secondary)", marginTop: 4 }}>
-                      Cleaned on {new Date(activeDetail.upload_date).toLocaleString()}
+                      Uploaded on {new Date(activeDetail.upload_date).toLocaleString()}
+                      {(activeDetail.sheets?.length ?? 0) > 1 && ` · Summary for ${activeDetail.sheet_name}`}
                     </div>
                   </div>
 
@@ -550,7 +566,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                 <div
                   style={{
                     display: "grid",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
                     gap: 14,
                   }}
                 >
@@ -590,7 +606,7 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                     <div style={{ fontSize: "0.84rem", color: "var(--ink-secondary)", marginTop: 4 }}>
                       {activeExport && activeExport.exact_duplicates_removed > 0
                         ? `${activeExport.exact_duplicates_removed.toLocaleString()} duplicate ${activeExport.exact_duplicates_removed === 1 ? "row" : "rows"} removed · ${activeDetail.cleaned_cols} cols`
-                        : `${activeDetail.cleaned_cols} ${activeDetail.cleaned_cols === 1 ? "column" : "columns"} ready to export`}
+                        : `${activeDetail.cleaned_cols} ${activeDetail.cleaned_cols === 1 ? "column" : "columns"}`}
                     </div>
                   </div>
 
@@ -630,14 +646,10 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                     }}
                   >
                     <div style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--ink-secondary)" }}>
-                      Left Untouched
+                      Active Flags
                     </div>
                     <div style={{ fontFamily: "var(--font-mono)", fontWeight: 700, fontSize: "1.24rem", marginTop: 5, color: "var(--ink-primary)" }}>
-                      {activeExport
-                        ? activeExport.issues_flagged > 0
-                          ? `${activeExport.issues_flagged.toLocaleString()} flagged`
-                          : `${activeExport.remaining_missing.toLocaleString()} blank`
-                        : "—"}
+                      {activeExport ? activeExport.issues_flagged.toLocaleString() : "—"}
                     </div>
                     <div style={{ fontSize: "0.84rem", color: "var(--ink-secondary)", marginTop: 4 }}>
                       {activeExport

@@ -75,23 +75,24 @@ The table groups the [registered handlers](backend/app/operations.py) by task.
 
 ### ✨ Dashboard
 
-- Drop a CSV or XLSX file into the upload area, select worksheets, or click **Try Random Sample (CSV / XLSX)** for rotating synthetic examples.
-- Choose **Attach Cleaning Rules (.json)** to reuse saved steps on matching columns. The rules skip planning and pass through the same safety gate.
+- Drop a CSV or XLSX file into the upload area, select worksheets, or click **Try Random Sample (CSV / XLSX)** for a fresh synthetic example without attached rules.
+- Choose **Attach Cleaning Rules (.json)** to reuse saved steps on matching columns. The rules skip planning and pass through the same safety gate. The uploader rejects a sheet with no matching columns and lists skipped targets for partial matches.
 - Follow progress in the **Aurora Silk** view. Server-sent events (SSE) stream updates, with polling as a fallback.
 
 ### 🗂️ Workspace
 
-- Search, filter, and sort the paginated **DuckDB/Parquet** grid. Turn on **Diff** to compare `Modified` and `Estimated` cells.
-- Edit a selected cell in the formula bar. Use `Ctrl+Z` to undo a manual edit and `Ctrl+Y` to redo it.
-- Ask the **Verification Assistant** which values were estimated or why a column changed. Answers draw on computed statistics and operation logs.
+- Search, filter, and sort the paginated **DuckDB/Parquet** grid. Filter counts reflect rows matching the search. Turn on **Diff** to compare `Modified` and `Estimated` cells.
+- Edit a selected cell in the formula bar or select a header and use **Rename column**. Use `Ctrl+Z` to undo and `Ctrl+Y` to redo outside text fields.
+- Ask the **Verification Assistant** about the active worksheet. Its suggestions update after edits and dismissals. If a provider is unavailable, the assistant can answer locally.
 - Open **Quality & Audit** to inspect flags, review Pandera checks, and download a Markdown or JSON **Proof Report**.
-- In **Flagged Records**, use **Dismiss Flag** for one item or confirm **Dismiss All Flags** for the active sheet. Both leave cell values unchanged.
-- Choose **Export Rules (.json)** to save cleaning rules for future files, or export the cleaned data as **CSV**, **XLSX**, **Parquet**, or **JSON**.
+- Saving a different value in a flagged cell clears its warning. **Undo** restores the previous value and warning.
+- To keep the values as they are, open **Flagged Records** and use **Dismiss Flag** for one item or confirm **Dismiss All Flags** for the active sheet.
+- **Export Rules (.json)** saves reusable pipeline steps for the source columns. Manual edits and dismissals stay in the session. **CSV**, **Parquet**, and **JSON** include the active sheet’s edits and renamed columns. **XLSX** includes every cleaned sheet and preserves unselected tabs.
 
 ### 📚 History
 
-- Search saved sessions in a table with internal scrolling and a sticky header. Open, export, or delete a session.
-- Review **Platform Telemetry** from `/api/metrics` for quality gains, latency, model calls, and safety interventions. Expand **Provider Breakdown** to see provider usage.
+- Search saved sessions, open completed workspaces, export results, or delete a saved session. Workbook summaries use the first cleaned sheet.
+- Review **Platform Telemetry** from `/api/metrics` for quality gains, latency, model calls, and safety interventions. Expand **Planning Modes** for counts of AI and local or saved-rule runs.
 
 ### ℹ️ About
 
@@ -307,7 +308,7 @@ npm run build
 
 **Latest verified results**
 
-- **85/85** backend tests passed across [8 test files](backend/tests/). The frontend production build also passed.
+- **93/93** backend tests passed across [8 test files](backend/tests/). The frontend production build also passed.
 - **6/6** synthetic benchmark datasets passed **120/120** Pandera checks with **0 LLM calls**.
 - Mean quality **83.93 → 98.15** (**+14.22 pts**) · Mean runtime **353.03 ms** per dataset.
 - Imputation preserved **100%** of observed values (**0 overwrites**). On the 15 masked values, the linear fit achieved **MAE 2.024** and **RMSE 2.6101**.

@@ -10,6 +10,7 @@ import tempfile
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional
+from urllib.parse import quote
 
 from fastapi import (
     APIRouter, BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile,
@@ -198,28 +199,27 @@ async def _handle_dataset_upload(
         try:
             loaded_s = json.loads(sheets)
             if isinstance(loaded_s, list):
-                parsed_sheets = [str(s).strip() for s in loaded_s if str(s).strip()]
+                parsed_sheets = [s for s in loaded_s if isinstance(s, str) and s]
             elif isinstance(loaded_s, str) and loaded_s.strip():
-                parsed_sheets = [loaded_s.strip()]
+                parsed_sheets = [loaded_s]
+            else:
+                raise HTTPException(status_code=400, detail="Select at least one worksheet.")
         except json.JSONDecodeError:
             parsed_sheets = [s.strip() for s in sheets.split(",") if s.strip()]
+        if not parsed_sheets:
+            raise HTTPException(status_code=400, detail="Select at least one worksheet.")
 
     parsed_recipe: Optional[CleaningRecipe] = None
-    raw_recipe_str: Optional[str] = None
-    if recipe_file is not None:
-        r_bytes = await recipe_file.read()
-        if r_bytes.strip():
-            raw_recipe_str = r_bytes.decode("utf-8", errors="strict")
-    elif recipe is not None and recipe.strip():
-        raw_recipe_str = recipe
-
-    if raw_recipe_str:
+    if recipe_file is not None or recipe is not None:
         try:
-            parsed_recipe = CleaningRecipe.model_validate_json(raw_recipe_str)
-        except Exception as exc:
+            raw_rules = (await recipe_file.read()).decode("utf-8-sig") if recipe_file else recipe
+            parsed_recipe = CleaningRecipe.model_validate_json(raw_rules or "")
+            if "operations" not in parsed_recipe.model_fields_set or parsed_recipe.schema_version != "1.0":
+                raise ValueError("Missing operations or unsupported rules version.")
+        except ValueError as exc:
             raise HTTPException(
                 status_code=400,
-                detail="Invalid cleaning rules. Choose a JSON file saved with Export Rules (.json).",
+                detail="Invalid cleaning rules. Choose a UTF-8 JSON file saved with Export Rules (.json).",
             ) from exc
 
     try:
@@ -523,7 +523,7 @@ def download_cleaning_report(
     return Response(
         content=content,
         media_type=media_type,
-        headers={"Content-Disposition": f'attachment; filename="{report_name}"'},
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(report_name)}"},
     )
 
 
@@ -541,7 +541,7 @@ def download_cleaning_recipe(
     return Response(
         content=content,
         media_type="application/json",
-        headers={"Content-Disposition": f'attachment; filename="{recipe_name}"'},
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(recipe_name)}"},
     )
 
 

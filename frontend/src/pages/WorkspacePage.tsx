@@ -23,6 +23,8 @@ import type {
   SessionSummary,
 } from "../types";
 
+const PAGE_SIZE = 100;
+
 interface WorkspacePageProps {
   sessionId: string;
   onBackToDashboard?: () => void;
@@ -88,7 +90,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [chatBusy, setChatBusy] = useState(false);
-  const gridReqSeqRef = useRef(0);
+  const chatRequest = useRef(0);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(search), 180);
@@ -103,9 +105,8 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
       .then((ov) => {
         if (cancelled) return;
         setOverview(ov);
-        if (!selectedSheet) {
-          setMessages(ov.chat_messages || []);
-        }
+        onSessionUpdated?.(ov.summary);
+        setMessages(ov.chat_messages || []);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -114,44 +115,43 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [sessionId, selectedSheet]);
+  }, [sessionId, selectedSheet, onSessionUpdated]);
 
   useEffect(() => {
-    let cancelled = false;
-    const reqSeq = ++gridReqSeqRef.current;
+    // Give every refresh its own request so a save cannot reuse an in-flight pre-edit page.
+    const controller = new AbortController();
 
     setGridLoading(true);
     setGridError(null);
     api
       .queryGrid(sessionId, {
         page,
-        page_size: 100,
+        page_size: PAGE_SIZE,
         search: debouncedSearch,
         sort_by: sortBy,
         sort_dir: sortDir,
         filter_mode: filterMode,
         filter_col: filterCol,
         sheet: selectedSheet,
-      })
+      }, controller.signal)
       .then((g) => {
-        if (cancelled || reqSeq !== gridReqSeqRef.current) return;
+        if (controller.signal.aborted) return;
         setGrid(g);
         // An edit can remove the last match on a filtered page. Follow the server's clamped page.
         if (g.page !== page) setPage(g.page);
       })
       .catch((err) => {
-        if (cancelled || reqSeq !== gridReqSeqRef.current) return;
+        if (controller.signal.aborted) return;
+        setGrid(null);
         setGridError(err instanceof Error ? err.message : "Failed to load spreadsheet rows.");
       })
       .finally(() => {
-        if (!cancelled && reqSeq === gridReqSeqRef.current) {
+        if (!controller.signal.aborted) {
           setGridLoading(false);
         }
       });
 
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [sessionId, selectedSheet, page, debouncedSearch, sortBy, sortDir, filterMode, filterCol, refreshNonce]);
 
   const handleSelectSheet = (sheetName: string) => {
@@ -159,11 +159,16 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
       return;
     }
     setSelectedSheet(sheetName);
+    chatRequest.current++;
+    setChatBusy(false);
+    setMessages([]);
+    setGrid(null);
     setMutationError(null);
     setPage(1);
     setFilterCol(null);
     setFilterMode("all");
     setSearch("");
+    setDebouncedSearch("");
     setSortBy(null);
     setSelection({ type: "dataset" });
   };
@@ -173,6 +178,19 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
     setMutationError(null);
     try {
       const updated = await fn();
+      // Renaming (including undo/redo) preserves column order.
+      const before = overview?.column_disposition ?? [];
+      const after = updated.column_disposition ?? [];
+      if (before.length === after.length) {
+        const index = before.findIndex((col, i) => col.column !== after[i].column);
+        if (index >= 0) {
+          const oldName = before[index].column;
+          const newName = after[index].column;
+          setFilterCol((col) => col === oldName ? newName : col);
+          setSortBy((col) => col === oldName ? newName : col);
+          setSelection((sel) => sel.column === oldName ? { ...sel, column: newName } : sel);
+        }
+      }
       setOverview(updated);
       onSessionUpdated?.(updated.summary);
       setRefreshNonce((n) => n + 1);
@@ -209,10 +227,12 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
   };
 
   const handleAsk = async (question: string) => {
+    const request = ++chatRequest.current;
     setMessages((prev) => [...prev, { role: "user", content: question }]);
     setChatBusy(true);
     try {
       const resp = await api.askChat(sessionId, question, selectedSheet);
+      if (request !== chatRequest.current) return;
       setMessages((prev) => [
         ...prev,
         {
@@ -222,19 +242,21 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
             metric: resp.metric,
             stats_result: resp.stats_result,
             ai_mode: resp.ai_mode,
+            ai_notice: resp.ai_notice,
           },
         },
       ]);
     } catch (err) {
+      if (request !== chatRequest.current) return;
       setMessages((prev) => [
         ...prev,
         {
           role: "assistant",
-          content: `Error: ${err instanceof Error ? err.message : "Unable to answer question."}`,
+          content: err instanceof Error ? err.message : "Unable to answer right now. Please try again.",
         },
       ]);
     } finally {
-      setChatBusy(false);
+      if (request === chatRequest.current) setChatBusy(false);
     }
   };
 
@@ -271,6 +293,15 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
   }
 
   const { summary } = overview;
+  const missingRuleColumns = overview.operation_logs.find((entry) => entry.operation === "match_cleaning_rules");
+  const sheetPending = selectedSheet !== null && selectedSheet !== overview.active_sheet;
+  if (sheetPending || summary.status !== "completed") {
+    return (
+      <div role="status" style={{ textAlign: "center", padding: 36 }}>
+        {sheetPending ? `Opening ${selectedSheet}…` : "This session has no completed results. Check History for its status."}
+      </div>
+    );
+  }
   const cleanedSheets = overview.cleaned_sheets || summary.sheets || [];
   const displayedSheet = selectedSheet ?? overview.active_sheet ?? summary.sheet_name ?? null;
   const resolvedExportFormat: "csv" | "xlsx" | "parquet" | "json" =
@@ -284,7 +315,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
   );
 
   return (
-    <div className="dj-ide-shell">
+    <div className="dj-ide-shell" aria-busy={mutationBusy}>
       {/* Workspace Header Ribbon */}
       <div className="dj-ide-topbar">
         <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0, flexWrap: "wrap" }}>
@@ -307,13 +338,13 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
             {summary.original_format.toUpperCase()}
             {displayedSheet ? ` · ${displayedSheet}` : ""}
           </span>
-          <span className={`dj-badge ${statusInfo.badgeClass}`}>
+          <span className={`dj-badge ${statusInfo.badgeClass}`} role="status">
             {statusInfo.badgeClass === "dj-badge-slate" ? (
               <CheckCircle2 size={12} />
             ) : (
               <AlertTriangle size={12} />
             )}
-            {statusInfo.label}
+            {mutationBusy ? "Saving…" : statusInfo.label}
           </span>
           <span
             className="dj-badge dj-badge-neutral"
@@ -398,7 +429,8 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
               <option value="json">JSON</option>
             </select>
             <a
-              href={api.exportUrl(sessionId, resolvedExportFormat, displayedSheet)}
+              href={mutationBusy ? undefined : api.exportUrl(sessionId, resolvedExportFormat, displayedSheet)}
+              aria-disabled={mutationBusy}
               download
               className="dj-btn dj-btn-primary"
               style={{
@@ -420,6 +452,11 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
       {/* Main Seamless Split IDE Area */}
       <div className={`dj-ide-body ${assistantOpen ? "" : "assistant-collapsed"}`}>
         <div className="dj-ide-main">
+          {missingRuleColumns && (
+            <div role="status" className="dj-badge-attention" style={{ padding: "8px 16px", overflowWrap: "anywhere" }}>
+              Cleaning rules skipped missing columns · {missingRuleColumns.affected_column}
+            </div>
+          )}
           {cleanedSheets.length > 1 && (
             <div
               style={{
@@ -473,7 +510,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
           )}
           {tab === "grid" ? (
             <DataGrid
-              key={sessionId}
+              key={displayedSheet ?? sessionId}
               grid={grid}
               flaggedIssues={overview.flagged_issues}
               loading={gridLoading}
@@ -505,7 +542,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
               onToggleDiff={() => setShowDiff((d) => !d)}
               undoCount={overview.undo_count || 0}
               redoCount={overview.redo_count || 0}
-              mutationBusy={mutationBusy}
+              mutationBusy={mutationBusy || gridLoading || search !== debouncedSearch || Boolean(gridError)}
               mutationError={mutationError}
               onClearMutationError={() => setMutationError(null)}
               onApplyOperation={handleApplyOperation}
@@ -521,24 +558,29 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
               )}
               <QualityDashboard
                 overview={overview}
-                mutationBusy={mutationBusy || (selectedSheet !== null && selectedSheet !== overview.active_sheet)}
+                mutationBusy={mutationBusy}
                 onApplyOperation={handleApplyOperation}
                 onDismissFlag={handleDismissFlag}
                 onDismissAllFlags={handleDismissAllFlags}
                 onDismissAbbreviation={handleDismissAbbreviation}
                 onNavigateGrid={(mode, opts) => {
-                  const nextMode = mode || "all";
+                  const targetRow = opts?.row;
+                  const nextMode = targetRow != null ? "all" : mode || "all";
                   setFilterMode(nextMode);
                   setFilterCol(nextMode !== "all" && opts?.column ? opts.column : null);
                   setSearch(opts?.search ?? "");
+                  setDebouncedSearch(opts?.search ?? "");
+                  if (targetRow != null) setSortBy(null);
                   if (opts?.column) {
                     setSelection({
                       type: opts.row !== undefined && opts.row !== null ? "cell" : "column",
                       column: opts.column,
                       row: opts.row ?? null,
                     });
+                  } else {
+                    setSelection({ type: "dataset" });
                   }
-                  setPage(1);
+                  setPage(targetRow == null ? 1 : Math.floor(targetRow / PAGE_SIZE) + 1);
                   setTab("grid");
                 }}
               />
@@ -559,6 +601,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
                 suggestedQuestions={overview.suggested_questions || []}
                 onAsk={handleAsk}
                 busy={chatBusy}
+                disabled={mutationBusy}
                 onClose={() => setAssistantOpen(false)}
               />
             </div>

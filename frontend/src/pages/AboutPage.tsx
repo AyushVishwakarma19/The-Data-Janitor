@@ -160,7 +160,7 @@ const TECH_STACK_GROUPS = [
       "RapidFuzz & cleanco",
       "dateparser, phonenumbers, pycountry, email-validator, word2number",
       "React 18, TypeScript, Vite & Lucide React",
-      "pytest (85 tests across 8 test files)",
+      "pytest (93 tests across 8 test files)",
     ],
   },
 ];
@@ -260,7 +260,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({ health, onGoToDashboard })
             }}
           >
             <div style={{ fontSize: "0.95rem", color: "var(--ink-secondary)", lineHeight: 1.6 }}>
-              Edit a cell or replace matching values in a column. Undo or redo edits before
+              Edit a cell, replace matching values or select a header to rename a column. Undo or redo edits before
               exporting CSV, XLSX, Parquet or JSON. Download a Markdown or JSON proof report
               and use Export Rules (.json) to save cleaning rules for future files.
             </div>
@@ -480,7 +480,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({ health, onGoToDashboard })
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))",
+              gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 290px), 1fr))",
               gap: 28,
             }}
           >
@@ -517,7 +517,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({ health, onGoToDashboard })
                   The <strong style={{ color: "var(--ink-primary)" }}>History</strong>{" "}
                   telemetry bar reads <CodeTag>{METRICS_PATH}</CodeTag> for dataset counts,
                   average quality gain, latency, token usage, fallback rate and safety blocks.
-                  Expand Provider Breakdown to see provider counts.
+                  Expand Planning Modes to compare AI runs with local and saved-rule runs.
                 </div>
                 <div>
                   <strong style={{ color: "var(--ink-primary)" }}>Linear imputation</strong>{" "}

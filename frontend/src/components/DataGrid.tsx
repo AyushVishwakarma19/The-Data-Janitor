@@ -117,7 +117,7 @@ function cellDiff(row: GridRow, column: string) {
 
 export const DataGrid: React.FC<DataGridProps> = ({
   grid,
-  flaggedIssues = [],
+  flaggedIssues,
   loading,
   gridError,
   search,
@@ -144,10 +144,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
   onUndo,
   onRedo,
 }) => {
-  const thRefs = useRef<Record<string, HTMLTableCellElement | null>>({});
+  const thRefs = useRef<Record<string, HTMLTableCellElement | null>>(Object.create(null));
   const selectedCellRef = useRef<HTMLTableCellElement | null>(null);
   const formulaInputRef = useRef<HTMLInputElement | null>(null);
   const [draftValue, setDraftValue] = useState("");
+  const selectedHeader = selection.type === "column" ? selection.column : null;
+  const [draftName, setDraftName] = useState("");
+  useEffect(() => setDraftName(selectedHeader ?? ""), [selectedHeader]);
 
   const scrollToColumn = (colName: string) => {
     const el = thRefs.current[colName];
@@ -157,10 +160,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
   };
 
   useEffect(() => {
-    if (filterCol) {
-      scrollToColumn(filterCol);
-    }
-  }, [filterCol, grid?.page]);
+    const column = filterCol ?? selectedHeader;
+    if (column && !loading) scrollToColumn(column);
+  }, [filterCol, selectedHeader, loading, grid?.page]);
 
   const selectedRowObj =
     selection.type === "cell" && selection.row !== null && selection.row !== undefined
@@ -170,25 +172,29 @@ export const DataGrid: React.FC<DataGridProps> = ({
   const selectedCellValue =
     selectedRowObj && selectedCellCol ? selectedRowObj.values[selectedCellCol] : undefined;
   const selectedCellImputed =
-    selectedRowObj && selectedCellCol ? estimateMethod(selectedRowObj, selectedCellCol) : undefined;
+    showDiff && selectedRowObj && selectedCellCol ? estimateMethod(selectedRowObj, selectedCellCol) : undefined;
   const selectedDiff =
     showDiff && selectedRowObj && selectedCellCol ? cellDiff(selectedRowObj, selectedCellCol) : undefined;
-  const selectedCellFlags =
-    selectedRowObj && selectedCellCol
-      ? flaggedIssues.filter((fl) => {
-          const cols = fl.column.split(",").map((c) => c.trim().toLowerCase());
-          const colMatch = cols.includes(selectedCellCol.toLowerCase()) || fl.column === "*";
-          if (!colMatch) return false;
-          if (fl.row_index !== null) {
-            return fl.row_index === selectedRowObj.row_index;
-          }
-          return selectedRowObj.flagged_columns.includes(selectedCellCol);
-        })
-      : [];
-  const primaryFlagNote =
-    selectedCellFlags.length > 0
-      ? (selectedCellFlags[0].plain_english || "").trim() || selectedCellFlags[0].message
-      : null;
+  // Use the same cell flags for the icon and selected-cell note. The server counts search matches.
+  const flagsByRow = React.useMemo(() => {
+    if (!flaggedIssues) return null;
+    const columns = new Set(grid?.columns.map((col) => col.name));
+    const byRow = new Map<number, Map<string, FlaggedIssue>>();
+    for (const flag of flaggedIssues) {
+      if (flag.row_index === null || !columns.has(flag.column)) continue;
+      let cells = byRow.get(flag.row_index);
+      if (!cells) {
+        cells = new Map();
+        byRow.set(flag.row_index, cells);
+      }
+      if (!cells.has(flag.column)) cells.set(flag.column, flag);
+    }
+    return byRow;
+  }, [flaggedIssues, grid?.columns]);
+  const selectedFlag = selectedRowObj && selectedCellCol
+    ? flagsByRow?.get(selectedRowObj.row_index)?.get(selectedCellCol)
+    : undefined;
+  const primaryFlagNote = selectedFlag?.plain_english?.trim() || selectedFlag?.message;
 
   const initialCellText =
     selectedCellValue === null || selectedCellValue === undefined ? "" : String(selectedCellValue);
@@ -209,14 +215,13 @@ export const DataGrid: React.FC<DataGridProps> = ({
   }, [selectedRowObj?.row_index, selectedCellCol, initialCellText]);
 
   useEffect(() => {
-    if (selection.type === "cell" && selectedCellRef.current) {
+    if (!loading && selection.type === "cell" && selectedCellRef.current) {
       selectedCellRef.current.scrollIntoView({
-        behavior: "smooth",
-        block: "nearest",
+        block: "center",
         inline: "center",
       });
     }
-  }, [selection.type, selection.row, selection.column, grid?.page]);
+  }, [selection.type, selection.row, selection.column, grid, loading]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -259,7 +264,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
     await onApplyOperation({
       op: "replace_values",
       column: selectedCellCol,
-      old_value: initialCellText,
+      old_value: selectedCellValue,
       new_value: draftValue === "" ? null : draftValue,
     });
   };
@@ -267,7 +272,10 @@ export const DataGrid: React.FC<DataGridProps> = ({
   const startRow = grid && grid.rows.length > 0 ? (grid.page - 1) * grid.page_size + 1 : 0;
   const endRow = grid ? (grid.page - 1) * grid.page_size + grid.rows.length : 0;
   const matchedColEntries = Object.entries(grid?.matched_columns || {});
-  const filterCounts = grid?.filter_counts || {};
+  if (filterCol && !matchedColEntries.some(([name]) => name === filterCol)) {
+    matchedColEntries.push([filterCol, 0]);
+  }
+  const filterCounts = grid?.filter_counts ?? {};
 
   return (
     <div className="dj-sheet-container">
@@ -394,7 +402,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
           </div>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           {onUndo && (
             <button
               type="button"
@@ -567,7 +575,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       <div className="dj-grid-scroll">
         {!grid ? (
           <div style={{ padding: 52, textAlign: "center", fontSize: "0.92rem", color: "var(--ink-secondary)" }}>
-            Loading dataset grid...
+            {gridError ? "Try changing the search or reload this workspace." : "Loading dataset grid..."}
           </div>
         ) : grid.rows.length === 0 ? (
           <div style={{ padding: 52, textAlign: "center", fontSize: "0.92rem", color: "var(--ink-secondary)" }}>
@@ -595,7 +603,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       className={isColSelected ? "selected-col" : ""}
                       onClick={() => onSelect({ type: "column", column: col.name })}
                       style={{ minWidth: bounds.minWidth, maxWidth: bounds.maxWidth }}
-                      title={originalName ? `Renamed · ${originalName} → ${col.name}` : `Column '${col.name}' (${col.dtype})`}
+                      title={originalName ? `Renamed · ${originalName} → ${col.name}` : `Column '${col.name}' (${col.dtype}) · Select to rename`}
                     >
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
@@ -691,7 +699,9 @@ export const DataGrid: React.FC<DataGridProps> = ({
                       const isNull = val === null || val === undefined || val === "";
                       const isImputed = Boolean(diff?.method);
                       const isChanged = Boolean(diff) && !isImputed;
-                      const isFlagged = row.flagged_columns.includes(col.name);
+                      const isFlagged = flagsByRow
+                        ? flagsByRow.get(row.row_index)?.has(col.name) ?? false
+                        : row.flagged_columns.includes(col.name);
                       const isSelected =
                         selection.type === "cell" &&
                         selection.row === row.row_index &&
@@ -740,6 +750,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
                               }`}
                             >
                               null
+                              {isFlagged && <AlertTriangle size={13} color="var(--taupe-accent)" />}
                             </span>
                           ) : (
                             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -810,6 +821,7 @@ export const DataGrid: React.FC<DataGridProps> = ({
       <div className="dj-sheet-footer">
         {mutationError && (
           <div
+            role="alert"
             style={{
               padding: "6px 10px",
               borderRadius: 5,
@@ -843,7 +855,34 @@ export const DataGrid: React.FC<DataGridProps> = ({
             )}
           </div>
         )}
-        {selectedRowObj && selectedCellCol && (
+        {selectedHeader && onApplyOperation && grid?.columns.some((col) => col.name === selectedHeader) && (
+          <form
+            style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (mutationBusy || !draftName.trim() || draftName.trim() === selectedHeader) return;
+              void onApplyOperation({ op: "rename_column", column: selectedHeader, new_name: draftName.trim() });
+            }}
+          >
+            <label htmlFor="grid-column-name">Column name</label>
+            <input
+              id="grid-column-name"
+              value={draftName}
+              disabled={mutationBusy}
+              onChange={(event) => setDraftName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") onSelect({ type: "dataset" });
+              }}
+              style={{ padding: "6px 10px", border: "1px solid var(--border-strong)", borderRadius: 5, minWidth: 0 }}
+            />
+            <button type="submit" className="dj-btn dj-btn-primary"
+              disabled={mutationBusy || !draftName.trim() || draftName.trim() === selectedHeader}>
+              Rename column
+            </button>
+            <button type="button" className="dj-btn" onClick={() => onSelect({ type: "dataset" })}>Close</button>
+          </form>
+        )}
+        {selectedRowObj && selectedCellCol && Object.prototype.hasOwnProperty.call(selectedRowObj.values, selectedCellCol) && (
           <div
             style={{
               padding: "6px 10px",

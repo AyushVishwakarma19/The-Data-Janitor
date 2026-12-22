@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import time
@@ -10,16 +11,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict
 
+import httpx
 import openpyxl
 import pandas as pd
 import pytest
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
 
+from app.ai_provider import AIOrchestrator
 from app.config import Settings
 from app.database import Database
 from app.main import app
-from app.models import ManualOperationRequest, PlannedOperation
+from app.models import ManualOperationRequest, PlannedOperation, StatQueryPlan
 from app.operations import execute_operations
 from app.orchestrator import SessionManager, _save_dataframe
 
@@ -109,6 +112,16 @@ def test_grid_diff_survives_deletion_paging_and_rename(isolated_env, monkeypatch
     assert mgr.query_grid(sid, filter_mode="changed", filter_col="recipient").rows == [row]
     assert mgr.query_grid(sid, filter_mode="imputed", filter_col="status").rows == [row]
     assert mgr.query_grid(sid, filter_mode="changed", filter_col="status").filtered_rows == 100
+
+    # Search must scope both the ribbon and column chips on both storage paths.
+    for mode in ("all", "changed", "imputed", "missing", "flagged"):
+        result = mgr.query_grid(sid, page=2, search="R-101", filter_mode=mode)
+        assert result.filter_counts["all"] == result.filter_counts["imputed"] == 1
+        assert result.filter_counts[mode] == result.filtered_rows == len(result.rows)
+        assert result.page == 1
+        for column, count in result.matched_columns.items():
+            focused = mgr.query_grid(sid, search="R-101", filter_mode=mode, filter_col=column)
+            assert count == focused.filtered_rows == 1
 
     mgr.undo_manual_operation(sid)
     restored = mgr.query_grid(sid, page=2).rows[0]
@@ -460,6 +473,9 @@ def test_recipe_export_safety_gated_replay_and_parquet_json_exports(isolated_env
         assert _wait(client, sid2)["status"] == "completed"
 
         ov2 = client.get(f"/api/sessions/{sid2}").json()
+        current_rules = client.get(f"/api/sessions/{sid2}/recipe").json()
+        assert current_rules["dataset_name"] == "weekly.csv"
+        assert not any(op["operation"] == "delete_rows" for op in current_rules["operations"])
         assert ov2["summary"]["cleaned_rows"] == 2  # delete_rows was blocked cleanly
         assert any(f["issue_type"] == "safety_destructive" for f in ov2["flagged_issues"])
         grid2 = client.get(f"/api/sessions/{sid2}/grid").json()
@@ -528,11 +544,239 @@ def test_anonymous_browser_session_isolation(isolated_env):
         assert client.get(path + "/grid", headers=alice).json()["total_rows"] == 2
         assert client.delete(path, headers=alice).status_code == 200
         assert client.get("/api/sessions", headers=alice).json() == []
+        assert client.get("/api/metrics", headers=alice).json()["total_sessions"] == 0
         assert client.get(f"/api/sessions/{other_sid}", headers=bob).status_code == 200
 
         db.update_session(other_sid, upload_date=(datetime.now(timezone.utc) - timedelta(hours=80)).isoformat())
         assert mgr.cleanup_expired_sessions(retention_hours=72) == 1
         assert db.get_session(other_sid, "browser-b") is None
+
+
+def test_upload_rejects_bad_rules_and_explains_limits_before_queueing(isolated_env):
+    _, _, settings = isolated_env
+    settings.max_rows = 2
+    settings.max_file_size_mb = 1
+    with TestClient(app) as client:
+        for route in ("/api/upload", "/api/sessions/upload"):
+            file = ("people.csv", b"name,age\nAda,23\nBill,27\n")
+            for bad in (b"", b"  ", b"{", b"{}", b"\xff\xfe", b'{"operations":42}'):
+                res = client.post(route, files={"file": file, "recipe_file": ("rules.json", bad)})
+                assert res.status_code == 400 and "Export Rules" in res.json()["detail"]
+            rules = {"operations": [{"operation": "trim_whitespace", "target_columns": ["unrelated"]}]}
+            res = client.post(route, files={"file": file}, data={"recipe": json.dumps(rules)})
+            assert res.status_code == 400 and "unrelated" in res.json()["detail"]
+            for content, hint in (
+                (b"", "empty"), (b"name,age\n", "empty"),
+                (b"x" * (1024**2 + 1), "1 MB"), (file[1] + b"Cora,31\n", "2 row"),
+            ):
+                res = client.post(route, files={"file": (file[0], content)})
+                assert res.status_code == 400 and hint in res.json()["detail"]
+        assert client.get("/api/sessions").json() == []
+        rules["operations"][0]["target_columns"] = ["NAME", "unrelated"]
+        valid = json.dumps(rules).encode("utf-8-sig")
+        res = client.post("/api/upload", files={"file": file, "recipe_file": ("rules.json", valid)})
+        path = "/api/sessions/" + res.json()["session_id"]
+        assert client.get(path).json()["summary"]["status"] == "completed"
+        assert any(
+            entry["status"] == "skipped" and "unrelated" in entry["validation_result"]
+            for entry in client.get(path).json()["operation_logs"]
+        )
+        assert client.get(path + "/recipe").json()["operations"][0]["target_columns"] == ["name"]
+
+
+def test_random_samples_are_fresh_and_independent(isolated_env):
+    with TestClient(app) as client:
+        ids, formats = set(), set()
+        for _ in range(2):
+            response = client.get("/api/sample-datasets/random")
+            assert response.headers["cache-control"] == "no-store"
+            sample = response.json()
+            fmt = Path(sample["filename"]).suffix
+            formats.add(fmt)
+            raw = base64.b64decode(sample["content"]) if fmt == ".xlsx" else sample["content"].encode()
+            sid = client.post("/api/upload", files={"file": (sample["filename"], raw)}).json()["session_id"]
+            ids.add(sid)
+            path = f"/api/sessions/{sid}"
+            overview = client.get(path).json()
+            assert overview["summary"]["status"] == "completed"
+            assert overview["summary"]["dataset_name"] == sample["filename"]
+            assert overview["undo_count"] == 0 and not overview["chat_messages"]
+            client.post(path + "/chat", json={"question": "What changed?"}).raise_for_status()
+        assert len(ids) == 2 and formats == {".csv", ".xlsx"}
+
+
+def test_secondary_sheet_flags_chat_undo_and_downloads(isolated_env):
+    _, db, _ = isolated_env
+    stream = io.BytesIO()
+    wb = openpyxl.Workbook()
+    main = wb.active
+    main.title = "Main"
+    main.append(["sku", "name"])
+    main.append(["A-1", "Main value"])
+    sheet = wb.create_sheet("Sales ")
+    sheet.append(["record_id", "region", "name"])
+    for i in range(12):
+        sheet.append([f"R-{i:02}", "North", f"Item {i}"])
+    wb.create_sheet("Cover")["A1"] = "Keep this"
+    wb.save(stream)
+    with TestClient(app) as client:
+        files = {"file": ("売上.xlsx", stream.getvalue())}
+        assert client.post("/api/upload", files=files, data={"sheets": "[]"}).status_code == 400
+        sid = client.post("/api/upload", files=files, data={"sheets": '["Main", "Sales "]'}).json()["session_id"]
+        path = f"/api/sessions/{sid}"
+        query = {"sheet": "Sales "}
+        issue = {"column": "name", "issue_type": "needs_review", "message": "Check this"}
+        db.replace_flagged_issues(sid, [dict(issue, id="primary", row_index=0)])
+        db.replace_flagged_issues(sid, [
+            dict(issue, id="one", row_index=10), dict(issue, id="two", row_index=11),
+            dict(issue, id="three", row_index=11, column="region"),
+        ], sheet_name="Sales ")
+        assert client.post(path + "/flags/primary/dismiss", params=query).status_code == 404
+        assert client.post(path + "/flags/two/dismiss").status_code == 404
+
+        def post(route, **data):
+            response = client.post(path + route, params=query, json=data)
+            response.raise_for_status()
+            return response.json()
+
+        def grid(**filters):
+            return client.get(path + "/grid", params={**query, **filters}).json()
+
+        renamed = post("/operations", op="rename_column", column="name", new_name="Review, name")
+        assert renamed["flagged_issues"][0]["column"] == "Review, name"
+        assert grid(filter_mode="flagged")["filter_counts"]["flagged"] == 2
+        assert grid(filter_mode="flagged", search="R-11")["matched_columns"] == {"region": 1, "Review, name": 1}
+        assert post("/undo")["flagged_issues"][0]["column"] == "name"
+        post("/redo")
+        edited = post("/operations", op="set_cell_value", column="Review, name", row_index=10, value="Revised")
+        assert "What changed in Review, name?" in edited["suggested_questions"]
+        assert "Why was 1 row flagged?" in edited["suggested_questions"]
+        answer = post("/chat", question="What changed in Review, name?")
+        assert answer["stats_result"]["actual_value_mappings"] == [{"before": "Item 10", "after": "Revised", "count": 1}]
+        assert post("/chat", question="Why was 1 row flagged?")["stats_result"]["total_flags"] == 2
+        assert client.get(path).json()["chat_messages"] == []
+        assert len(client.get(path, params=query).json()["chat_messages"]) == 4
+        post("/operations", op="rename_column", column="Review, name", new_name="Reviewed")
+        audit = post("/chat", question="What changed in Reviewed?")["stats_result"]
+        assert [op["operation"] for op in audit["operations"]][-3:] == [
+            "rename_column", "set_cell_value", "rename_column"
+        ]
+        post("/undo")
+        assert post("/flags/three/dismiss")["export_summary"]["issues_flagged"] == 1
+        assert grid(filter_mode="flagged")["matched_columns"] == {"Review, name": 1}
+        # The remaining flag belongs to the whole header "Review, name", not to "name".
+        post("/operations", op="rename_column", column="region", new_name="name")
+        assert post("/chat", question="What changed in name?")["stats_result"]["flagged_count"] == 0
+        post("/undo")
+        assert len(client.get(path + "/report", params={**query, "format": "json"}).json()["flagged_issues"]) == 1
+        clean = post("/flags/dismiss-all")
+        assert not any("flagged" in q for q in clean["suggested_questions"])
+        assert not grid()["rows"][11]["flagged_columns"]
+        assert post("/chat", question="Is this dataset ready to export & use?")["stats_result"]["flagged_count"] == 0
+        assert [f["id"] for f in client.get(path).json()["flagged_issues"]] == ["primary"]
+        md = client.get(path + "/report", params=query).text
+        assert "`3` columns" in md and "No active flags remain on this sheet." in md
+        assert "Revised" in md and "Review, name" in md
+        proof = client.get(path + "/report", params={**query, "format": "json"}).json()
+        assert proof["verification_proof"]["residual_issues_count"] == 0
+        assert proof["flagged_issues"] == [] and proof["operation_logs"][-1]["after_samples"] == ["Revised"]
+        rules = client.get(path + "/recipe", params=query)
+        assert "cleaning_rules.json" in rules.headers["Content-Disposition"]
+        assert rules.json()["source_columns"] == ["record_id", "region", "name"]
+        assert "Revised" not in rules.text
+
+        def download(fmt):
+            return io.BytesIO(client.get(path + "/export", params={**query, "format": fmt}).content)
+
+        for frame in (pd.read_csv(download("csv")), pd.read_parquet(download("parquet")), pd.read_json(download("json"))):
+            assert frame.columns.tolist() == ["record_id", "region", "Review, name"]
+            assert frame.at[10, "Review, name"] == "Revised"
+        output = openpyxl.load_workbook(download("xlsx"))
+        assert output["Sales "]["C1"].value == "Review, name" and output["Sales "]["C12"].value == "Revised"
+        assert output["Main"]["B2"].value == "Main value" and output["Cover"]["A1"].value == "Keep this"
+        output.close()
+
+
+@pytest.mark.parametrize("failure", ["429", "timeout", "offline"])
+def test_assistant_provider_failure_uses_current_local_counts(isolated_env, monkeypatch, failure):
+    mgr, _, settings = isolated_env
+    sid = mgr.initialize_upload("items.csv", b"item_id,name\nX1,Apple\nX2,Orange\n")
+    asyncio.run(mgr.run_cleaning_pipeline(sid))
+    settings.groq_api_key = "mock"
+    mgr.ai = AIOrchestrator(settings)
+
+    async def fail(*args):
+        if failure == "429":
+            req = httpx.Request("POST", "https://example.invalid")
+            httpx.Response(429, request=req).raise_for_status()
+        if failure == "timeout":
+            raise httpx.ReadTimeout("timed out")
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(mgr.ai.provider, "parse_stat_query", fail)
+    answer = asyncio.run(mgr.ask_assistant(sid, "Is this dataset ready to export & use?"))
+    assert answer.ai_mode == "fallback"
+    assert {"429": "rate limit", "timeout": "timed out", "offline": "network error"}[failure] in answer.ai_notice
+    assert answer.stats_result["flagged_count"] == 0
+
+    async def parse(*args):
+        return StatQueryPlan(metric="readiness_check")
+
+    monkeypatch.setattr(mgr.ai.provider, "parse_stat_query", parse)
+    monkeypatch.setattr(mgr.ai.provider, "format_stat_answer", fail)
+    local = asyncio.run(mgr.ask_assistant(sid, "Is this dataset ready to export & use?"))
+    assert local.ai_mode == "fallback" and local.ai_notice == answer.ai_notice
+    assert local.answer == answer.answer and local.stats_result == answer.stats_result
+
+
+def test_manual_types_history_and_dismissal_survive_replay(isolated_env):
+    mgr, db, _ = isolated_env
+    sid = mgr.initialize_upload(
+        "stock.csv", b"record_id,qty,active\nA-100,2,True.\nA-101,4,False.\nA-102,2,True.\n"
+    )
+    asyncio.run(mgr.run_cleaning_pipeline(sid))
+
+    def edit(op, column, **params):
+        return mgr.apply_manual_operation(sid, ManualOperationRequest(op=op, column=column, **params))
+
+    def values(col):
+        return [row.values[col] for row in mgr.query_grid(sid).rows]
+
+    edit("set_cell_value", "active", row_index=0, value="false")
+    assert values("active") == [False, False, True]
+    mgr.undo_manual_operation(sid)
+    assert values("active") == [True, False, True]
+    mgr.redo_manual_operation(sid)
+    assert values("active") == [False, False, True]
+    mgr.undo_manual_operation(sid)
+    edit("replace_values", "qty", old_value=2, new_value="2.5")
+    assert values("qty") == [2.5, 4, 2.5]
+    mgr.undo_manual_operation(sid)
+    assert values("qty") == [2, 4, 2]
+    edit("set_cell_value", "qty", row_index=1, value="pending")
+    assert values("qty") == [2, "pending", 2]
+    mgr.undo_manual_operation(sid)
+    assert values("qty") == [2, 4, 2]
+    renamed = edit("rename_column", "record_id", new_name="Code")
+    assert "Code" in renamed.protected_columns
+    assert "record_id" in mgr.undo_manual_operation(sid).protected_columns
+    duplicate = edit("replace_values", "record_id", old_value="A-102", new_value="A-100")
+    assert duplicate.after_quality["duplicate_rows"] == 1
+    readiness = asyncio.run(mgr.ask_assistant(sid, "Is this dataset ready to export & use?"))
+    assert not readiness.stats_result["bi_ready"] and "1 exact duplicate" in readiness.answer
+    mgr.undo_manual_operation(sid)
+    issue = dict(id="late", column="qty", row_index=2, issue_type="needs_review", message="Check")
+    db.replace_flagged_issues(sid, [issue])
+    edit("delete_rows", None, row_indices=[0])
+    with TestClient(app) as client:
+        assert client.get("/api/sessions").json()[0]["detailed_status"] == "cleaned_with_unresolved_issues"
+        mgr.dismiss_flag(sid, "late")
+        assert client.get("/api/sessions").json()[0]["detailed_status"] == "cleaned_successfully"
+        assert not mgr.undo_manual_operation(sid).flagged_issues
+        assert not mgr.redo_manual_operation(sid).flagged_issues
+        db.replace_flagged_issues(sid, [dict(issue, id=str(i), row_index=None) for i in range(201)])
+        proof = client.get(f"/api/sessions/{sid}/report?format=json").json()
+        assert len(proof["flagged_issues"]) == proof["export_summary"]["issues_flagged"] == 201
 
 
 def test_api_token_auth_and_session_retention_ttl(isolated_env):

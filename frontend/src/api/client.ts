@@ -19,18 +19,25 @@ export const METRICS_PATH = METRICS_URL.slice(RAW_BASE.length);
 const CLIENT_ID_KEY = "dj_client_id";
 let temporaryClientId: string | undefined;
 
+function newClientId(): string {
+  // randomUUID requires a secure context. Local network previews may use HTTP.
+  return crypto.randomUUID?.() ?? Array.from(
+    crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")
+  ).join("");
+}
+
 export function getClientId(): string {
   if (temporaryClientId) return temporaryClientId;
   try {
     const stored = localStorage.getItem(CLIENT_ID_KEY)?.trim();
     if (stored) return stored;
 
-    const id = crypto.randomUUID();
+    const id = newClientId();
     localStorage.setItem(CLIENT_ID_KEY, id);
     return id;
   } catch {
     // Storage may be blocked. Keep this page isolated from the shared default ID.
-    temporaryClientId = crypto.randomUUID();
+    temporaryClientId = newClientId();
     return temporaryClientId;
   }
 }
@@ -55,12 +62,16 @@ const inflightGridMap = new Map<string, Promise<GridQueryResponse>>();
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   headers.set("X-Client-ID", getClientId());
-  const res = await fetch(url, { ...init, headers });
+  const res = await fetch(url, { ...init, headers }).catch((err) => {
+    if (init?.signal?.aborted) throw err;
+    throw new Error("Couldn’t reach The Data Janitor. Check your connection and try again.");
+  });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
       const data = await res.json();
-      if (data?.detail) detail = data.detail;
+      if (typeof data?.detail === "string") detail = data.detail;
+      else if (Array.isArray(data?.detail)) detail = data.detail.map((item: { msg: string }) => item.msg).join(" ");
     } catch {
       // ignore non-json
     }

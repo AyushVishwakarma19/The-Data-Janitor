@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api/client";
 import { Navbar, type AppPage } from "./components/Navbar";
 import { ProcessingView } from "./components/ProcessingView";
@@ -33,6 +33,9 @@ export function App() {
   const [page, setPage] = useState<AppPage>(initialRoute.page);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [workspaceSummary, setWorkspaceSummary] = useState<SessionSummary | null>(null);
+  const sessionsRequest = useRef(0);
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(initialRoute.sessionId);
   const [processingSessionId, setProcessingSessionId] = useState<string | null>(null);
@@ -40,11 +43,16 @@ export function App() {
   const [stageInfo, setStageInfo] = useState<ProcessingStageInfo | null>(null);
 
   const refreshSessions = useCallback(async () => {
+    const request = ++sessionsRequest.current;
     try {
       const list = await api.listSessions();
+      if (request !== sessionsRequest.current) return;
       setSessions(list);
-    } catch {
-      // backend starting up
+      setHistoryError(null);
+    } catch (err) {
+      if (request === sessionsRequest.current) {
+        setHistoryError(err instanceof Error ? err.message : "Unable to refresh History.");
+      }
     }
   }, []);
 
@@ -80,10 +88,17 @@ export function App() {
       if (parsed.sessionId) {
         setActiveSessionId(parsed.sessionId);
       }
+      if (parsed.page === "history") void refreshSessions();
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, []);
+  }, [refreshSessions]);
+
+  useEffect(() => {
+    if (page !== "history" || !sessions.some((s) => ["processing", "queued"].includes(s.status))) return;
+    const timer = window.setTimeout(refreshSessions, 2000);
+    return () => window.clearTimeout(timer);
+  }, [page, sessions, refreshSessions]);
 
   useEffect(() => {
     api.health().then(setHealth).catch(() => null);
@@ -212,7 +227,13 @@ export function App() {
   };
 
   const handleDeleteSession = async (sessionId: string) => {
-    await api.deleteSession(sessionId);
+    try {
+      await api.deleteSession(sessionId);
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : "Could not delete this session.");
+      return;
+    }
+    setSessions((prev) => prev.filter((s) => s.session_id !== sessionId));
     if (activeSessionId === sessionId) {
       if (page === "workspace") {
         navigate("history", null);
@@ -230,7 +251,7 @@ export function App() {
         onNavigate={(p) => navigate(p)}
         hasActiveSession={Boolean(activeSessionId)}
         health={health}
-        activeSession={sessions.find((s) => s.session_id === activeSessionId) ?? null}
+        activeSession={workspaceSummary?.session_id === activeSessionId ? workspaceSummary : null}
       />
 
       <main style={{ flex: 1 }}>
@@ -251,15 +272,13 @@ export function App() {
             key={activeSessionId}
             sessionId={activeSessionId}
             onBackToDashboard={() => navigate("dashboard", null)}
-            onSessionUpdated={(summary) =>
-              setSessions((prev) =>
-                prev.map((s) => (s.session_id === summary.session_id ? summary : s))
-              )
-            }
+            onSessionUpdated={setWorkspaceSummary}
           />
         ) : page === "history" ? (
           <HistoryPage
             sessions={sessions}
+            error={historyError}
+            onRefresh={refreshSessions}
             onOpenSession={handleOpenSession}
             onDeleteSession={handleDeleteSession}
           />

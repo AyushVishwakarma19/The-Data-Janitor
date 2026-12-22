@@ -162,7 +162,7 @@ _NUMERIC_DUCK_TYPES = {
 }
 
 
-def _save_dataframe(df: pd.DataFrame, base_dir: Path, stem: str) -> Path:
+def _save_dataframe(df: pd.DataFrame, base_dir: Path, stem: str, *, preserve_types: bool = False) -> Path:
     """Persist DataFrame as Apache Parquet (with ingestion_events sidecar), falling back to pickle if needed."""
     base_dir.mkdir(parents=True, exist_ok=True)
     if stem == "original":
@@ -181,6 +181,12 @@ def _save_dataframe(df: pd.DataFrame, base_dir: Path, stem: str) -> Path:
             pkl_path.unlink(missing_ok=True)
             return pq_path
         except Exception:
+            if preserve_types:
+                # Arrow cannot represent mixed numbers and text in one column.
+                # An explicit override must not stringify all other cells or break undo.
+                df.to_pickle(pkl_path)
+                pq_path.unlink(missing_ok=True)
+                return pkl_path
             safe_df = df.copy()
             safe_df.attrs = {}
             for col in safe_df.columns:
@@ -474,7 +480,7 @@ class SessionManager:
             raise ValueError("Uploaded file is empty.")
         if len(raw_bytes) > self.settings.max_file_size_bytes:
             raise ValueError(
-                f"File size exceeds the {self.settings.max_file_size_mb} MB MVP limit."
+                f"File size exceeds the {self.settings.max_file_size_mb} MB limit."
             )
 
         session_id = uuid.uuid4().hex[:12]
@@ -487,7 +493,7 @@ class SessionManager:
             if ext == "xlsx" and sheets:
                 unique_sheets: List[str] = []
                 for s_item in sheets:
-                    s_clean = str(s_item).strip()
+                    s_clean = str(s_item)
                     if s_clean and s_clean not in unique_sheets:
                         unique_sheets.append(s_clean)
                 if not unique_sheets:
@@ -500,6 +506,18 @@ class SessionManager:
             else:
                 df, sheet_name = read_dataset_file(orig_path, ext, self.settings.max_rows)
                 cleaned_sheet_dfs.append((sheet_name, df))
+            if recipe is not None:
+                named = {c for op in recipe.operations for c in op.target_columns if c != "*"}
+                expected = named or set(recipe.source_columns)
+                for name, frame in cleaned_sheet_dfs:
+                    present = {str(c).lower() for c in frame.columns}
+                    if expected and not any(c.lower() in present for c in expected):
+                        where = f"worksheet '{name}'" if name else "this file"
+                        examples = ", ".join(sorted(expected)[:4])
+                        raise ValueError(
+                            f"Cleaning rules don't match any columns in {where}. "
+                            f"Expected columns such as {examples}. Choose matching rules or remove the attachment."
+                        )
         except Exception:
             shutil.rmtree(sdir, ignore_errors=True)
             raise
@@ -776,6 +794,18 @@ class SessionManager:
                 plan = self._build_recipe_plan(attached_recipe, before_profile)
                 ai_mode = "fallback"
                 ai_notice = "Applied the attached cleaning rules (.json) through the five-tier safety gate."
+                present = {c.name.lower() for c in before_profile.columns}
+                skipped = sorted({
+                    name for op in attached_recipe.operations for name in op.target_columns
+                    if name != "*" and name.lower() not in present
+                })
+                if skipped:
+                    detail = "No matching columns for " + ", ".join(skipped)
+                    ingestion_logs.append(OperationLogEntry(
+                        step_index=0, detected_issue="Missing rule targets", operation="match_cleaning_rules",
+                        affected_column=", ".join(skipped), affected_count=0, reason=detail,
+                        validation_result="Skipped: " + detail, status="skipped", timestamp=_now_iso(),
+                    ))
             else:
                 plan, ai_mode, ai_notice = await self.ai.plan_cleaning(before_profile)
 
@@ -941,16 +971,12 @@ class SessionManager:
                 imputed_cells=imputed_cells_map,
                 profile=after_profile,
             )
-            recipe_obj = (
-                attached_recipe
-                if attached_recipe is not None
-                else self._build_export_recipe(
-                    dataset_name=sess["dataset_name"],
-                    domain=plan.domain,
-                    orig_df=orig_df,
-                    protected=protected,
-                    planned_ops=executable_ops + pass2_applied_ops,
-                )
+            recipe_obj = self._build_export_recipe(
+                dataset_name=sess["dataset_name"],
+                domain=plan.domain,
+                orig_df=orig_df,
+                protected=protected,
+                planned_ops=executable_ops + pass2_applied_ops,
             )
             return {
                 "is_primary": is_primary,
@@ -1738,6 +1764,17 @@ class SessionManager:
         return before != after or isinstance(before, bool) != isinstance(after, bool)
 
     @staticmethod
+    def _renamed_columns(operation_logs: List[Dict[str, Any]], columns: Set[str]) -> Dict[str, str]:
+        """Resolve active rename chains back to the original upload."""
+        renamed: Dict[str, str] = {}
+        for entry in operation_logs:
+            if (entry["operation"] == "rename_column" and entry["status"] in {"applied", "user_edit"}
+                    and entry.get("before_samples") and entry.get("after_samples")):
+                old, new = entry["before_samples"][0], entry["after_samples"][0]
+                renamed[new] = renamed.pop(old, old)
+        return {col: src for col, src in renamed.items() if col in columns and col != src}
+
+    @staticmethod
     def _grid_original_frame(original: pd.DataFrame, renamed: Dict[str, str]) -> pd.DataFrame:
         if not renamed:
             return original
@@ -1785,6 +1822,22 @@ class SessionManager:
             # A conversion such as "1200" to 1200 is visible even when the text matches.
             different = f"{wc} IS NOT NULL OR {oc} IS NOT NULL"
         return f"({modified} AND (o.__dj_o_lbl__ IS NULL OR {different}))"
+
+    @classmethod
+    def _duck_grid_filters(
+        cls, columns: List[str], sources: Dict[str, str], w_types: Dict[str, str], o_types: Dict[str, str],
+        column: Optional[str] = None,
+    ) -> Dict[str, str]:
+        targets = [column] if column else columns
+        return {
+            "all": "TRUE",
+            "missing": "(" + (" OR ".join(f"w.{_sql_ident(c)} IS NULL" for c in targets) or "FALSE") + ")",
+            "flagged": f"list_contains(fa.cols, {_sql_lit(column)})" if column else "fa.cols IS NOT NULL",
+            "imputed": f"list_contains(ia.cols, {_sql_lit(column)})" if column else "ia.cols IS NOT NULL",
+            "changed": "(" + (" OR ".join(
+                cls._duck_changed_expr(c, sources, w_types, o_types) for c in targets
+            ) or "FALSE") + ")",
+        }
 
     @staticmethod
     def _register_aux_tables_duckdb(
@@ -1861,14 +1914,7 @@ class SessionManager:
         work_cols = [cp["name"] for cp in columns_dicts]
         work_cols_set = set(work_cols)
 
-        # Replay only active renames in sheet order, including chains and undo/redo.
-        renamed: Dict[str, str] = {}
-        for entry in operation_logs:
-            if (entry["operation"] == "rename_column" and entry["status"] in {"applied", "user_edit"}
-                    and entry.get("before_samples") and entry.get("after_samples")):
-                old, new = entry["before_samples"][0], entry["after_samples"][0]
-                renamed[new] = renamed.pop(old, old)
-        renamed = {col: src for col, src in renamed.items() if col in work_cols_set and col != src}
+        renamed = self._renamed_columns(operation_logs, work_cols_set)
 
         mode_counts: Dict[str, Dict[str, int]] = {
             "missing": {},
@@ -1916,30 +1962,10 @@ class SessionManager:
 
                 join_clause = "FROM w_src w LEFT JOIN o_src o ON w.__dj_lbl__ = o.__dj_o_lbl__ LEFT JOIN imp_agg ia ON w.__dj_lbl__ = ia.__dj_lbl__ LEFT JOIN flag_agg fa ON w.__dj_pos__ = fa.__dj_pos__"
 
-                missing_any_terms = [f"(w.{_sql_ident(c)} IS NULL)" for c in work_cols]
-                changed_any_terms = [
-                    self._duck_changed_expr(c, source_columns, w_types, o_types)
-                    for c in work_cols
-                ]
-                missing_any_sql = " OR ".join(missing_any_terms) if missing_any_terms else "FALSE"
-                changed_any_sql = " OR ".join(changed_any_terms) or "FALSE"
-                tot_row = con.execute(
-                    f"""
-                    SELECT COUNT(*)::BIGINT AS c_all,
-                           COUNT(*) FILTER (WHERE {changed_any_sql})::BIGINT AS c_chg,
-                           COUNT(*) FILTER (WHERE ia.cols IS NOT NULL)::BIGINT AS c_imp,
-                           COUNT(*) FILTER (WHERE {missing_any_sql})::BIGINT AS c_mis,
-                           COUNT(*) FILTER (WHERE fa.cols IS NOT NULL)::BIGINT AS c_flg
-                    {join_clause}
-                    """
-                ).fetchone()
-                filter_counts = {
-                    "all": int(tot_row[0]),
-                    "changed": int(tot_row[1]),
-                    "imputed": int(tot_row[2]),
-                    "missing": int(tot_row[3]),
-                    "flagged": int(tot_row[4]),
-                }
+                filters = self._duck_grid_filters(work_cols, source_columns, w_types, o_types)
+                totals = ", ".join(f"COUNT(*) FILTER (WHERE {expr})" for expr in filters.values())
+                tot_row = con.execute(f"SELECT {totals} {join_clause}").fetchone()
+                filter_counts = dict(zip(filters, tot_row))
 
                 # Compute per-column mode counts in clean chunked aggregate passes
                 for start_c in range(0, len(work_cols), 30):
@@ -2174,48 +2200,29 @@ class SessionManager:
                     where_parts.append("(" + " OR ".join(search_terms) + ")")
                     params.extend([q] * len(work_cols))
 
-                has_fcol = bool(filter_col and str(filter_col) in work_cols_set)
-                fc = str(filter_col) if has_fcol else ""
-                if norm_mode == "missing":
-                    if has_fcol:
-                        where_parts.append(f"w.{_sql_ident(fc)} IS NULL")
-                    elif work_cols:
-                        where_parts.append(
-                            "(" + " OR ".join(f"w.{_sql_ident(c)} IS NULL" for c in work_cols) + ")"
-                        )
-                    else:
-                        where_parts.append("FALSE")
-                elif norm_mode == "flagged":
-                    if has_fcol:
-                        where_parts.append(f"list_contains(COALESCE(fa.cols, []), {_sql_lit(fc)})")
-                    else:
-                        where_parts.append("fa.cols IS NOT NULL")
-                elif norm_mode == "imputed":
-                    if has_fcol:
-                        where_parts.append(f"list_contains(COALESCE(ia.cols, []), {_sql_lit(fc)})")
-                    else:
-                        where_parts.append("ia.cols IS NOT NULL")
-                elif norm_mode == "changed":
-                    if has_fcol:
-                        where_parts.append(self._duck_changed_expr(fc, source_columns, w_types, o_types))
-                    elif work_cols:
-                        chg_terms = [
-                            self._duck_changed_expr(c, source_columns, w_types, o_types)
+                # Badges describe the current search across all columns. A column chip
+                # further narrows the active mode without changing the other badges.
+                filters = self._duck_grid_filters(work_cols, source_columns, w_types, o_types)
+                if q:
+                    search_sql = " AND ".join(where_parts) or "TRUE"
+                    predicates = list(filters.values())
+                    if norm_mode != "all":
+                        predicates.extend(
+                            self._duck_grid_filters(work_cols, source_columns, w_types, o_types, c)[norm_mode]
                             for c in work_cols
-                        ]
-                        where_parts.append("(" + " OR ".join(chg_terms) + ")")
-                    else:
-                        where_parts.append("FALSE")
+                        )
+                    totals = ", ".join(f"COUNT(*) FILTER (WHERE {expr})" for expr in predicates)
+                    counts = con.execute(f"SELECT {totals} {join_clause} WHERE {search_sql}", params).fetchone()
+                    filter_counts = dict(zip(filters, counts))
+                    matched_columns = {c: n for c, n in zip(work_cols, counts[len(filters):]) if n}
 
+                filtered_total = filter_counts[norm_mode]
+                if norm_mode != "all":
+                    if filter_col and filter_col in work_cols_set:
+                        filters = self._duck_grid_filters(work_cols, source_columns, w_types, o_types, filter_col)
+                        filtered_total = matched_columns.get(filter_col, 0)
+                    where_parts.append(filters[norm_mode])
                 where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
-
-                if not where_parts:
-                    filtered_total = total_rows_count
-                else:
-                    cnt_row = con.execute(
-                        f"SELECT COUNT(*)::BIGINT {join_clause} {where_sql}", params
-                    ).fetchone()
-                    filtered_total = int(cnt_row[0]) if cnt_row else 0
 
                 total_pages = max(1, (filtered_total + page_size - 1) // page_size)
                 page = max(1, min(page, total_pages))
@@ -2325,27 +2332,37 @@ class SessionManager:
             orig_aligned = orig_aligned_source.reindex(working.index)
             lbl_str_series = pd.Series([str(lbl) for lbl in working.index], index=working.index)
 
+            if search.strip():
+                filter_counts["all"] = int(mask.sum())
+                matched_columns = {}
+            modes = mode_counts if search.strip() else ([norm_mode] if norm_mode != "all" else [])
+            new_rows = pd.Series(~working.index.isin(orig_aligned_source.index), index=working.index)
+            active_mask = pd.Series(False, index=working.index)
+            for mode in modes:
+                any_col = pd.Series(False, index=working.index)
+                for c in working.columns:
+                    if mode == "missing":
+                        cell_mask = working[c].isna()
+                    elif mode == "flagged":
+                        cell_mask = pd.Series(
+                            [(i, str(c)) in flagged_map for i in pos_indices], index=working.index, dtype=bool
+                        )
+                    else:
+                        estimated = lbl_str_series.isin(imputed_cells_map.get(str(c), {}))
+                        cell_mask = estimated if mode == "imputed" else self._modified_mask(
+                            working[c], orig_aligned.get(c), new_rows, estimated
+                        )
+                    any_col |= cell_mask
+                    if mode == norm_mode:
+                        if search.strip():
+                            count = int((mask & cell_mask).sum())
+                            if count:
+                                matched_columns[str(c)] = count
+                        if filter_col not in work_cols_set or c == filter_col:
+                            active_mask |= cell_mask
+                filter_counts[mode] = int((mask & any_col).sum())
             if norm_mode != "all":
-                target_cols = [filter_col] if (filter_col and filter_col in working.columns) else list(working.columns)
-                m_filter = pd.Series(False, index=working.index)
-                if norm_mode == "missing":
-                    for c in target_cols:
-                        m_filter |= working[c].isna()
-                elif norm_mode == "flagged":
-                    for c in target_cols:
-                        m_filter |= pd.Series([bool(flagged_map.get((i, str(c)))) for i in range(len(working))], index=working.index)
-                elif norm_mode == "imputed":
-                    for c in target_cols:
-                        keys = set(imputed_cells_map.get(str(c), {}).keys())
-                        if keys:
-                            m_filter |= lbl_str_series.isin(keys)
-                elif norm_mode == "changed":
-                    new_row_mask = pd.Series(~working.index.isin(orig_aligned_source.index), index=working.index)
-                    for c in target_cols:
-                        imp_rows = imputed_cells_map.get(str(c))
-                        i_mask = lbl_str_series.isin(imp_rows) if imp_rows else None
-                        m_filter |= self._modified_mask(working[c], orig_aligned.get(c), new_row_mask, i_mask)
-                mask &= m_filter
+                mask &= active_mask
 
             filtered_df = working.loc[mask].copy()
             filtered_df["__pos__"] = [pos for pos, keep in zip(pos_indices, mask.tolist()) if keep]
@@ -2572,7 +2589,7 @@ class SessionManager:
             flags = self.db.get_flagged_issues(sid, sheet_name=db_key)
 
         schema_failed = vproof.get("schema_valid") is False
-        empty_output = int(after_q.get("row_count") or sess.get("cleaned_rows") or 0) == 0
+        empty_output = int(after_q.get("row_count", sess.get("cleaned_rows") or 0)) == 0
         has_blocking_duplicates = int(after_q.get("duplicate_rows") or 0) > 0
         has_blocking_mismatches = int(after_q.get("type_mismatch_columns") or 0) > 0
         has_critical_blocker_flags = any(
@@ -2628,7 +2645,7 @@ class SessionManager:
             int(l.get("affected_count") or 0)
             for l in op_logs
             if l.get("status") in {"applied", "user_edit"}
-            and l.get("operation") not in (row_ops | {"impute_missing"})
+            and l.get("operation") not in (row_ops | {"impute_missing", "rename_column"})
         )
         cleaning_status = self.compute_cleaning_status(sess, flags=flags, sheet_name=resolved_sheet)
         detailed_status = self.compute_detailed_status(
@@ -2682,7 +2699,7 @@ class SessionManager:
 
         return {
             "original_rows": int(before_q.get("row_count") or sess.get("original_rows") or 0),
-            "exported_rows": int(after_q.get("row_count") or sess.get("cleaned_rows") or 0),
+            "exported_rows": int(after_q.get("row_count", sess.get("cleaned_rows") or 0)),
             "exact_duplicates_removed": exact_dups_removed,
             "remaining_duplicates": int(after_q.get("duplicate_rows") or 0),
             "values_corrected": values_corrected,
@@ -2805,7 +2822,7 @@ class SessionManager:
                 "telemetry": telemetry_obj.model_dump() if telemetry_obj else None,
                 "column_disposition": col_disp,
                 "operation_logs": op_logs,
-                "flagged_issues": flags[:200],
+                "flagged_issues": flags,
             }
             return json.dumps(payload, indent=2, default=str), f"{stem}_cleaning_proof.json", "application/json"
 
@@ -2818,7 +2835,7 @@ class SessionManager:
             f"- **Session ID:** `{session_id}`",
             f"- **Completion Outcome:** `{exp_sum['cleaning_status']}` ({exp_sum['detailed_status']})",
             f"- **Quality Score:** `{before_q.get('data_quality_score', 0)}` → **`{after_q.get('data_quality_score', 0)} / 100`** *(statistically estimated cells weighted at 0.35x uncertainty)*",
-            f"- **Dimensions:** `{exp_sum['original_rows']:,}` → **`{exp_sum['exported_rows']:,}` rows** × `{sess.get('cleaned_cols', 0)}` columns",
+            f"- **Dimensions:** `{exp_sum['original_rows']:,}` → **`{exp_sum['exported_rows']:,}` rows** × `{after_q.get('column_count', 0)}` columns",
             "",
             "## 1. Export & Transformation Reconciliation",
             "",
@@ -2827,7 +2844,7 @@ class SessionManager:
             f"| Original Rows | {exp_sum['original_rows']:,} |",
             f"| Exported Rows | {exp_sum['exported_rows']:,} |",
             f"| Exact Duplicates Removed | {exp_sum['exact_duplicates_removed']:,} |",
-            f"| Values Corrected | {exp_sum['values_corrected']:,} |",
+            f"| Value corrections across steps | {exp_sum['values_corrected']:,} |",
             f"| Values Estimated (Imputed) | {exp_sum['values_imputed']:,} |",
             f"| Remaining Preserved Nulls | {exp_sum['remaining_missing']:,} |",
             f"| Flagged Records for Review | {exp_sum['issues_flagged']:,} |",
@@ -2844,8 +2861,9 @@ class SessionManager:
             "|---|---|---:|---:|---:|---:|---|",
         ]
         for cd in col_disp:
+            column = cd["column"].replace("|", r"\|")
             lines.append(
-                f"| `{cd['column']}` | `{cd['dtype']}` | {cd['observed_count']:,} | {cd['imputed_count']:,} | {cd['remaining_missing']:,} | {cd['flagged_count']:,} | {cd['disposition']} |"
+                f"| `{column}` | `{cd['dtype']}` | {cd['observed_count']:,} | {cd['imputed_count']:,} | {cd['remaining_missing']:,} | {cd['flagged_count']:,} | {cd['disposition']} |"
             )
 
         lines.extend(["", "## 4. Executed Operations Log", ""])
@@ -2853,10 +2871,14 @@ class SessionManager:
             lines.append(
                 f"{l['step_index']}. **{l['operation']}** on `{l['affected_column']}` — {l['affected_count']:,} affected (`{l['status']}`) · {l['validation_result']}"
             )
+            if l["status"] == "user_edit" and l["before_samples"] and l["after_samples"]:
+                before = json.dumps(l["before_samples"][0], ensure_ascii=False, default=str)
+                after = json.dumps(l["after_samples"][0], ensure_ascii=False, default=str)
+                lines.append(f"   - {l['detected_issue']} · `{before}` → `{after}`")
 
         lines.extend(["", "## 5. Flagged Records & Warnings", ""])
         if not flags:
-            lines.append("No anomalies or flagged issues remain.")
+            lines.append("No active flags remain on this sheet.")
         else:
             for fl in flags[:100]:
                 row_lbl = f"Row {int(fl['row_index']) + 1}" if fl.get("row_index") is not None else "Column"
@@ -2904,6 +2926,8 @@ class SessionManager:
         col_disps = self.get_column_disposition(session_id, sheet_name=resolved_sheet)
         exp_sum = self.get_export_summary(session_id, sheet_name=resolved_sheet)
 
+        renamed = self._renamed_columns(op_logs, set(working.columns))
+        original = self._grid_original_frame(original, renamed)
         stat_plan, stats_result, answer, ai_mode, ai_notice = await self.ai.answer_dataset_question(
             question,
             df_clean=working,
@@ -2920,12 +2944,12 @@ class SessionManager:
         )
 
         now = _now_iso()
-        self.db.add_chat_message(session_id, "user", question, {}, now)
+        self.db.add_chat_message(session_id, "user", question, {"sheet": resolved_sheet}, now)
         self.db.add_chat_message(
             session_id,
             "assistant",
             answer,
-            {"metric": stat_plan.metric, "stats_result": stats_result, "ai_mode": ai_mode},
+            {"sheet": resolved_sheet, "metric": stat_plan.metric, "stats_result": stats_result, "ai_mode": ai_mode, "ai_notice": ai_notice},
             now,
         )
 
@@ -2945,12 +2969,12 @@ class SessionManager:
         sheet_name: Optional[str] = None,
     ) -> Tuple[Path, str, str]:
         """Generate cleaned dataset export in CSV, multi-sheet XLSX, Parquet, or JSON without modifying originals."""
-        sess, resolved_sheet, _, _ = self._resolve_sheet_context(session_id, sheet_name)
+        sess, resolved_sheet, _, art_dir = self._resolve_sheet_context(session_id, sheet_name)
         sdir = self.session_dir(session_id)
         fmt = (export_format or sess["original_format"]).lower().strip().lstrip(".")
         stem = Path(sess["dataset_name"]).stem
         export_name = f"{stem}_cleaned.{fmt}"
-        out_path = sdir / export_name
+        out_path = (sdir if fmt == "xlsx" else art_dir) / export_name
 
         if fmt == "csv":
             working, _ = self._load_working_and_original(session_id, sheet_name=resolved_sheet)
@@ -3042,7 +3066,7 @@ class SessionManager:
                     operations=[],
                 ).model_dump()
         stem = Path(sess["dataset_name"]).stem
-        return json.dumps(recipe_dict, indent=2, default=str), f"{stem}_recipe.json"
+        return json.dumps(recipe_dict, indent=2, default=str), f"{stem}_cleaning_rules.json"
 
     def build_session_summary(self, sess: Dict[str, Any]) -> SessionSummary:
         """Convert a SQLite session row dict into an API SessionSummary."""
@@ -3200,24 +3224,33 @@ class SessionManager:
             summary_obj = summary_obj.model_copy(
                 update={
                     "sheet_name": resolved_sheet,
-                    "original_rows": int(sheet_meta.get("original_rows") or summary_obj.original_rows),
-                    "original_cols": int(sheet_meta.get("original_cols") or summary_obj.original_cols),
-                    "cleaned_rows": int(sheet_meta.get("cleaned_rows") or summary_obj.cleaned_rows),
-                    "cleaned_cols": int(sheet_meta.get("cleaned_cols") or summary_obj.cleaned_cols),
+                    "ai_mode": sheet_meta.get("ai_mode", summary_obj.ai_mode),
+                    "ai_notice": sheet_meta.get("ai_notice", summary_obj.ai_notice),
+                    "original_rows": int(sheet_meta.get("original_rows", summary_obj.original_rows)),
+                    "original_cols": int(sheet_meta.get("original_cols", summary_obj.original_cols)),
+                    "cleaned_rows": int(sheet_meta.get("cleaned_rows", summary_obj.cleaned_rows)),
+                    "cleaned_cols": int(sheet_meta.get("cleaned_cols", summary_obj.cleaned_cols)),
                     "transformations_count": int(
-                        sheet_meta.get("transformations_count") or summary_obj.transformations_count
+                        sheet_meta.get("transformations_count", summary_obj.transformations_count)
                     ),
                     "quality_score_before": float(
-                        sheet_meta.get("quality_score_before") or summary_obj.quality_score_before
+                        sheet_meta.get("quality_score_before", summary_obj.quality_score_before)
                     ),
                     "quality_score_after": float(
-                        sheet_meta.get("quality_score_after") or summary_obj.quality_score_after
+                        sheet_meta.get("quality_score_after", summary_obj.quality_score_after)
                     ),
                     "cleaning_status": self.compute_cleaning_status(sess, flags=flags, sheet_name=resolved_sheet),
                     "detailed_status": self.compute_detailed_status(sess, flags=flags, sheet_name=resolved_sheet),
                 }
             )
 
+        names = {item["column"] for item in column_disposition}
+        renamed = self._renamed_columns(op_logs, names)
+        if renamed:
+            column_semantics = {
+                col: column_semantics[renamed.get(col, col)] for col in names
+                if renamed.get(col, col) in column_semantics
+            }
         return SessionOverview(
             summary=summary_obj,
             domain=domain,
@@ -3234,7 +3267,10 @@ class SessionManager:
             export_summary=export_summary,
             operation_logs=op_logs,
             flagged_issues=flags,
-            chat_messages=self.db.get_chat_messages(session_id),
+            chat_messages=[
+                msg for msg in self.db.get_chat_messages(session_id)
+                if len(sheets_list) <= 1 or msg["meta"].get("sheet") == resolved_sheet
+            ],
             telemetry=telemetry,
             undo_count=undo_count,
             redo_count=redo_count,
@@ -3253,7 +3289,7 @@ class SessionManager:
     ) -> SessionOverview:
         """Persist updated working DataFrame/provenance and recompute Pandera & quality stats."""
         sess, resolved_sheet, db_key, art_dir = self._resolve_sheet_context(session_id, sheet_name)
-        wpath = _save_dataframe(working_df, art_dir, "working")
+        wpath = _save_dataframe(working_df, art_dir, "working", preserve_types=True)
         opath = _resolve_df_file(art_dir, "original")
         self._save_imputed_cells(session_id, imp_cells, sheet_name=resolved_sheet, sess=sess)
         cache_id = f"{session_id}::{db_key}" if db_key else session_id
@@ -3433,14 +3469,13 @@ class SessionManager:
 
         next_step = max((int(l.get("step_index") or 0) for l in op_logs), default=0) + 1
         delta: Optional[Dict[str, Any]] = None
-        protected_work = set(protected)
 
         def _exec_manual(planned_op: PlannedOperation) -> Tuple[pd.DataFrame, Dict[str, Dict[str, str]], List[OperationLogEntry], List[FlaggedIssue]]:
             imp_copy = {k: dict(v) for k, v in imp_cells.items()}
             res_df, res_logs, res_flags = execute_operations(
                 working,
                 [planned_op],
-                protected_columns=protected_work,
+                protected_columns=protected,
                 existing_flags=[f.model_copy() for f in flag_objs],
                 imputed_cells=imp_copy,
             )
@@ -3471,12 +3506,12 @@ class SessionManager:
             )
             new_df, new_imp, new_logs, new_flags = _exec_manual(planned)
             if not new_logs or int(new_logs[0].affected_count or 0) == 0:
-                return self.build_session_overview(session_id)
+                return self.build_session_overview(session_id, sheet_name=resolved_sheet)
 
             new_val_enc = _serialize_df_cell(new_df.at[label_idx, col])
             new_imp_val = new_imp.get(col, {}).get(str(label_idx))
             if old_val_enc == new_val_enc and old_imp == new_imp_val:
-                return self.build_session_overview(session_id)
+                return self.build_session_overview(session_id, sheet_name=resolved_sheet)
 
             entry = new_logs[0]
             entry.step_index = next_step
@@ -3525,15 +3560,15 @@ class SessionManager:
             )
             new_df, new_imp, new_logs, new_flags = _exec_manual(planned)
             if not new_logs or int(new_logs[0].affected_count or 0) == 0:
-                return self.build_session_overview(session_id)
+                return self.build_session_overview(session_id, sheet_name=resolved_sheet)
 
             changed_cells: List[Dict[str, Any]] = []
             for c in target_cols:
                 old_s = working[c]
                 new_s = new_df[c]
-                diff_mask = (old_s.isna() != new_s.isna()) | (
-                    (~old_s.isna()) & (old_s.astype(str) != new_s.astype(str))
-                )
+                diff_mask = old_s.isna() != new_s.isna()
+                present = old_s.notna() & new_s.notna()
+                diff_mask |= present & old_s.ne(new_s).fillna(False)
                 imp_b_col = imp_cells.get(c, {})
                 imp_a_col = new_imp.get(c, {})
                 diff_labels = set(working.index[diff_mask.fillna(False)].tolist())
@@ -3555,7 +3590,7 @@ class SessionManager:
                     )
 
             if not changed_cells:
-                return self.build_session_overview(session_id)
+                return self.build_session_overview(session_id, sheet_name=resolved_sheet)
 
             entry = new_logs[0]
             entry.step_index = next_step
@@ -3576,8 +3611,12 @@ class SessionManager:
             if not new_name:
                 raise ValueError("New column name is required.")
             old_name = req.column
+            if new_name.lower() in {"*", "__index_level_0__", "__pos__", "__sort__"} or new_name.lower().startswith("__dj_"):
+                raise ValueError("Choose a different column name. This name is reserved.")
+            if any(c != old_name and c.lower() == new_name.lower() for c in working.columns):
+                raise ValueError(f"Column '{new_name}' already exists.")
             if old_name == new_name:
-                return self.build_session_overview(session_id)
+                return self.build_session_overview(session_id, sheet_name=resolved_sheet)
 
             planned = PlannedOperation(
                 operation="rename_column",
@@ -3588,10 +3627,12 @@ class SessionManager:
                 risk_level="safe",
             )
             new_df, new_imp, new_logs, new_flags = _exec_manual(planned)
-            protected = protected_work
             if not new_logs or int(new_logs[0].affected_count or 0) == 0:
-                return self.build_session_overview(session_id)
+                return self.build_session_overview(session_id, sheet_name=resolved_sheet)
 
+            if old_name in protected:
+                protected.remove(old_name)
+                protected.add(new_name)
             entry = new_logs[0]
             entry.step_index = next_step
             entry.selected_method = "manual_edit"
@@ -3639,7 +3680,7 @@ class SessionManager:
             )
             new_df, new_imp, new_logs, new_flags = _exec_manual(planned)
             if not new_logs or int(new_logs[0].affected_count or 0) == 0:
-                return self.build_session_overview(session_id)
+                return self.build_session_overview(session_id, sheet_name=resolved_sheet)
 
             entry = new_logs[0]
             entry.step_index = next_step
@@ -3660,6 +3701,33 @@ class SessionManager:
 
         op_logs.append(delta["op_log"])
         flag_dicts = [f.model_dump() for f in new_flags]
+        if req.op in {"set_cell_value", "replace_values"} and flag_dicts:
+            # Flags use working row positions. After deduplication these may differ
+            # from the index labels used by the cell and imputation deltas.
+            resolved_flags = []
+            active_flags = []
+            for index, flag in enumerate(flag_dicts):
+                pos, col = flag["row_index"], flag["column"]
+                if (
+                    pos is not None
+                    and 0 <= pos < len(working)
+                    and col in working.columns
+                    and (req.column is None or col == req.column)
+                    and (req.op != "set_cell_value" or pos == req.row_index)
+                ):
+                    # Compare stored values after coercion, so confirming an estimate
+                    # or entering an equivalent number does not dismiss a warning.
+                    before = to_json_safe(working[col].iat[pos])
+                    after = to_json_safe(new_df[col].iat[pos])
+                    if self._grid_values_differ(before, after) and self._grid_values_differ(
+                        flag["original_value"], after
+                    ):
+                        resolved_flags.append((index, flag))
+                        continue
+                active_flags.append(flag)
+            if resolved_flags:
+                delta["resolved_flags"] = resolved_flags
+                flag_dicts = active_flags
         self.db.clear_manual_stack(session_id, "redo", sheet_name=db_key)
         self.db.push_manual_delta(session_id, "undo", req.op, delta, _now_iso(), sheet_name=db_key)
         return self._refresh_session_after_manual_mutation(
@@ -3704,6 +3772,18 @@ class SessionManager:
 
         if op_type in {"set_cell_value", "replace_values"}:
             self._apply_cell_delta(working, imp_cells, delta, reverse=reverse)
+            # Restore only this edit's flags, preserving independent dismissals.
+            resolved = delta.get("resolved_flags", [])
+            if reverse:
+                for index, flag in resolved:
+                    flags.insert(index, flag)
+            elif resolved:
+                resolved_ids = {flag["id"] for _, flag in resolved}
+                # A user may have explicitly dismissed a restored flag before redo.
+                delta["resolved_flags"] = [
+                    (index, flag) for index, flag in enumerate(flags) if flag["id"] in resolved_ids
+                ]
+                flags = [flag for flag in flags if flag["id"] not in resolved_ids]
         elif op_type == "rename_column":
             src_col = delta["new_name"] if reverse else delta["old_name"]
             dst_col = delta["old_name"] if reverse else delta["new_name"]
@@ -3718,6 +3798,11 @@ class SessionManager:
                 protected.remove(src_col)
                 protected.add(dst_col)
         elif op_type == "delete_rows":
+            # A dismissal made since the last replay must survive both directions.
+            source = "flags_after" if reverse else "flags_before"
+            dismissed = {f["id"] for f in delta[source]} - {f["id"] for f in flags}
+            for key in ("flags_before", "flags_after"):
+                delta[key] = [f for f in delta[key] if f["id"] not in dismissed]
             if reverse:
                 deleted_map = {int(d["pos"]): d for d in delta.get("deleted_rows", [])}
                 cols = delta.get("columns") or list(working.columns)
@@ -3794,8 +3879,8 @@ class SessionManager:
     def dismiss_flag(
         self, session_id: str, flag_id: str, sheet_name: Optional[str] = None
     ) -> SessionOverview:
-        _, resolved_sheet, _, _ = self._resolve_sheet_context(session_id, sheet_name)
-        removed = self.db.delete_flagged_issue(session_id, flag_id)
+        _, resolved_sheet, db_key, _ = self._resolve_sheet_context(session_id, sheet_name)
+        removed = self.db.delete_flagged_issue(session_id, flag_id, sheet_name=db_key)
         if removed is None:
             raise FileNotFoundError(f"Flag '{flag_id}' not found.")
         return self._refresh_after_flag_dismissal(session_id, resolved_sheet)
@@ -3836,9 +3921,18 @@ class SessionManager:
             residual_flags=flags,
             protected_columns=protected,
         )
+        logs = self.db.get_operation_logs(session_id, sheet_name=db_key)
+        profile = profile_dataframe(
+            working, max_sample_rows=0, imputed_cells=sum(len(v) for v in imp_cells.values()),
+            imputed_map=self._imputed_sets(imp_cells),
+        )
+        questions = build_schema_suggestions(
+            profile, operation_logs=logs, flagged_issues=flags, imputed_cells=imp_cells,
+        )
         self._build_and_save_grid_meta(
             art_dir,
-            operation_logs=self.db.get_operation_logs(session_id, sheet_name=db_key),
+            operation_logs=logs,
+            after_profile=profile,
             working_path=_resolve_df_file(art_dir, "working"),
             orig_path=_resolve_df_file(art_dir, "original"),
             imputed_cells_map=imp_cells,
@@ -3846,12 +3940,14 @@ class SessionManager:
             working_df=working,
         )
         if sheet_meta is not None:
+            sheet_meta["suggested_questions"] = questions
             sheet_meta["verification_proof"] = verification_proof
             all_sheets_meta[str(resolved_sheet)] = sheet_meta
             self._save_sheets_meta(session_id, all_sheets_meta)
         else:
             self.db.update_session(
                 session_id,
+                suggested_questions_json=json.dumps(questions),
                 verification_proof_json=json.dumps(verification_proof),
             )
         return self.build_session_overview(session_id, sheet_name=resolved_sheet)

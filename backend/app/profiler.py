@@ -1142,7 +1142,7 @@ def read_dataset_file(
         df, ingestion_events = _detect_header_and_footer(df_raw)
         if len(df) > max_rows:
             raise ValueError(
-                f"Dataset exceeds the supported MVP limit of {max_rows:,} rows. Please upload a smaller slice."
+                f"CSV exceeds the {max_rows:,} row limit. Please upload fewer rows."
             )
         if len(df.columns) == 0 or len(df) == 0:
             raise ValueError("The uploaded CSV file is empty or contains no data rows.")
@@ -1206,7 +1206,7 @@ def read_dataset_file(
         df, ingestion_events = _detect_header_and_footer(df_raw, merged_spans=merged_spans)
         if len(df) > max_rows:
             raise ValueError(
-                f"Dataset exceeds the supported MVP limit of {max_rows:,} rows. Please upload a smaller slice."
+                f"Worksheet '{active_sheet}' exceeds the {max_rows:,} row limit. Please upload fewer rows."
             )
         if len(df.columns) == 0 or len(df) == 0:
             raise ValueError(f"Worksheet '{active_sheet}' is empty and contains no data rows.")

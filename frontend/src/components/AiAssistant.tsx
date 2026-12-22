@@ -8,6 +8,7 @@ interface AiAssistantProps {
   suggestedQuestions: string[];
   onAsk: (question: string) => Promise<void>;
   busy: boolean;
+  disabled?: boolean;
   onClose?: () => void;
 }
 
@@ -161,6 +162,7 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
   suggestedQuestions,
   onAsk,
   busy,
+  disabled,
   onClose,
 }) => {
   const [input, setInput] = useState("");
@@ -174,7 +176,7 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
 
   const submit = async (q: string) => {
     const trimmed = q.trim();
-    if (!trimmed || busy) return;
+    if (!trimmed || busy || disabled) return;
     setInput("");
     await onAsk(trimmed);
   };
@@ -249,30 +251,31 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
               </strong>
             </div>
             Check what changed in a column, why rows were flagged, or whether your file is ready to export.
-            <div style={{ display: "flex", flexDirection: "column", gap: 7, marginTop: 14 }}>
-              {suggestedQuestions.slice(0, 4).map((q) => (
-                <button
-                  key={q}
-                  type="button"
-                  onClick={() => submit(q)}
-                  style={{
-                    textAlign: "left",
-                    padding: "9px 12px",
-                    borderRadius: 6,
-                    border: "1px solid var(--border-strong)",
-                    background: "var(--surface-elevated)",
-                    fontSize: "0.83rem",
-                    color: "var(--ink-primary)",
-                    fontWeight: 500,
-                    lineHeight: 1.4,
-                  }}
-                >
-                  {q}
-                </button>
-              ))}
-            </div>
           </div>
         )}
+        <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+          {suggestedQuestions.slice(0, 4).map((q) => (
+            <button
+              key={q}
+              type="button"
+              disabled={busy || disabled}
+              onClick={() => submit(q)}
+              style={{
+                textAlign: "left",
+                padding: "9px 12px",
+                borderRadius: 6,
+                border: "1px solid var(--border-strong)",
+                background: "var(--surface-elevated)",
+                fontSize: "0.83rem",
+                color: "var(--ink-primary)",
+                fontWeight: 500,
+                lineHeight: 1.4,
+              }}
+            >
+              {q}
+            </button>
+          ))}
+        </div>
 
         {messages.map((m, idx) => {
           const isUser = m.role === "user";
@@ -323,8 +326,15 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
                   marginBottom: 5,
                 }}
               >
-                Assistant
+                Assistant{m.meta?.ai_mode === "fallback" ? " · Local answer" : ""}
               </div>
+              {m.meta?.ai_mode === "fallback" && m.meta.ai_notice && !m.meta.ai_notice.includes("no API key") && (
+                <div style={{ marginBottom: 6, fontSize: "0.8rem" }}>
+                  {m.meta.ai_notice.includes("429") ? "AI rate limit reached." :
+                    m.meta.ai_notice.includes("timed out") ? "AI request timed out." : "AI service unavailable."}
+                  {" "}Using the worksheet’s local results.
+                </div>
+              )}
               {renderMarkdownContent(m.content)}
             </div>
           );
@@ -353,6 +363,7 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
         <input
           id="assistant-question-input"
           type="text"
+          maxLength={1000}
           autoComplete="off"
           aria-autocomplete="none"
           value={input}
@@ -380,7 +391,7 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({
         <button
           type="button"
           onClick={() => submit(input)}
-          disabled={busy || !input.trim()}
+          disabled={busy || disabled || !input.trim()}
           className="dj-btn dj-btn-primary"
           style={{ minHeight: 46, minWidth: 46, padding: "10px 15px" }}
           aria-label="Send question"

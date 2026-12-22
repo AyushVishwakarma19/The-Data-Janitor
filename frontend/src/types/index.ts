@@ -139,6 +139,7 @@ export interface ChatMessage {
     metric?: string;
     stats_result?: Record<string, unknown>;
     ai_mode?: string;
+    ai_notice?: string;
   };
   created_at?: string;
 }

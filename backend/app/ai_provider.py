@@ -859,6 +859,12 @@ class LocalDeterministicEngine:
     def parse_stat_query(question: str, profile: DatasetProfile) -> StatQueryPlan:
         low = question.lower()
         col_names = [c.name for c in profile.columns]
+        # A short header (e.g. "id" or "row") can also occur in a quick prompt.
+        if re.fullmatch(r"why (?:was|were) \d+ (?:row|item)s? flagged\?", low):
+            return StatQueryPlan(metric="flag_explanation")
+        for name in col_names:
+            if low == f"what changed in {name.lower()}?":
+                return StatQueryPlan(metric="column_audit", column=name)
         matched_cols = [
             c
             for c in sorted(col_names, key=len, reverse=True)
@@ -999,7 +1005,7 @@ class AIOrchestrator:
             return f"Local Deterministic Fallback active — {provider} ({model}) request timed out."
         if isinstance(err, httpx.RequestError):
             return f"Local Deterministic Fallback active — network error reaching {provider}."
-        first_line = str(err).splitlines()[0][:140] if err else "unknown error"
+        first_line = (str(err).strip() or "unknown error").splitlines()[0][:140]
         return f"Local Deterministic Fallback active ({provider} unavailable: {first_line})."
 
     @staticmethod
@@ -1149,16 +1155,20 @@ class AIOrchestrator:
 
     async def format_answer(
         self, question: str, stats_result: Dict[str, Any], raw_summary: str, mode: str
-    ) -> str:
-        if "error" in stats_result:
-            return raw_summary
-        if mode == "ai":
-            for prov in self._active_providers():
-                try:
-                    return await prov.format_stat_answer(question, stats_result, raw_summary)
-                except Exception:
-                    continue
-        return raw_summary
+    ) -> Tuple[str, Optional[str]]:
+        """Return the answer and any fallback notice from the formatting request."""
+        if mode != "ai" or "error" in stats_result:
+            return raw_summary, None
+        notice = None
+        for prov in self._active_providers():
+            try:
+                answer = await prov.format_stat_answer(question, stats_result, raw_summary)
+                if not answer.strip():
+                    raise ValueError("Empty AI response")
+                return answer, None
+            except Exception as exc:
+                notice = self._fallback_notice(exc, prov.name, prov.model)
+        return raw_summary, notice or self._fallback_notice()
 
     async def answer_dataset_question(
         self,
@@ -1191,5 +1201,7 @@ class AIOrchestrator:
             column_dispositions=column_dispositions,
             export_summary=export_summary,
         )
-        answer = await self.format_answer(question, stats_result, raw_summary, ai_mode)
+        answer, format_notice = await self.format_answer(question, stats_result, raw_summary, ai_mode)
+        if format_notice:
+            ai_mode, ai_notice = "fallback", format_notice
         return stat_plan, stats_result, answer, ai_mode, ai_notice

@@ -490,17 +490,17 @@ class Database:
                 int(redo_row["c"] if redo_row else 0),
             )
 
-    def delete_flagged_issue(self, session_id: str, flag_id: str) -> Optional[Dict[str, Any]]:
+    def delete_flagged_issue(self, session_id: str, flag_id: str, sheet_name: str = "") -> Optional[Dict[str, Any]]:
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM flagged_issues WHERE session_id = ? AND id = ?",
-                (session_id, flag_id),
+                "SELECT * FROM flagged_issues WHERE session_id = ? AND id = ? AND COALESCE(sheet_name, '') = ?",
+                (session_id, flag_id, sheet_name),
             ).fetchone()
             if not row:
                 return None
             conn.execute(
-                "DELETE FROM flagged_issues WHERE session_id = ? AND id = ?",
-                (session_id, flag_id),
+                "DELETE FROM flagged_issues WHERE session_id = ? AND id = ? AND COALESCE(sheet_name, '') = ?",
+                (session_id, flag_id, sheet_name),
             )
             d = dict(row)
             return {

@@ -84,7 +84,7 @@ interface QualityDashboardProps {
 
 function describeCleaningStatus(
   status?: string,
-  _detailedStatus?: string | null,
+  detailedStatus?: string | null,
   needsReviewCount = 0
 ): {
   title: string;
@@ -99,11 +99,18 @@ function describeCleaningStatus(
       badgeLabel: "Action Needed",
     };
   }
+  if (needsReviewCount === 0 && (detailedStatus === "cleaned_with_unresolved_issues" || detailedStatus === "requires_review")) {
+    return {
+      title: "Ready to export with notes",
+      subtitle: "Check the remaining blanks, estimates and review notes below before using this sheet.",
+      badgeLabel: "Ready · Items Noted",
+    };
+  }
   if (needsReviewCount === 0) {
     return {
       title: "Clean & Ready to Export",
       subtitle:
-        "All checks passed, and your original values and IDs were kept safe.",
+        "No active flags, missing cells or estimates remain on this sheet.",
       badgeLabel: "Ready to Export",
     };
   }
@@ -160,11 +167,11 @@ function explainColumnDisposition(
   cd: NonNullable<SessionOverview["column_disposition"]>[number]
 ): string {
   if (cd.remaining_missing === 0 && cd.imputed_count === 0 && cd.flagged_count === 0) {
-    return `All ${cd.observed_count.toLocaleString()} values came from your file and passed every check.`;
+    return `All ${cd.observed_count.toLocaleString()} cells are populated. No estimates or active flags remain.`;
   }
   const parts: string[] = [];
   if (cd.observed_count > 0) {
-    parts.push(`${cd.observed_count.toLocaleString()} original value${cd.observed_count === 1 ? "" : "s"}`);
+    parts.push(`${cd.observed_count.toLocaleString()} non-estimated value${cd.observed_count === 1 ? "" : "s"}`);
   }
   if (cd.imputed_count > 0) {
     const methods =
@@ -241,6 +248,8 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
     (f) => resolveFlagCategory(f) === "needs_review"
   ).length;
   const needsReviewCount = exp?.needs_review_count ?? computedNeedsReviewCount;
+  const columnNames = new Set(columnDisposition.map((col) => col.column));
+  const cellFlags = flagged_issues.filter((flag) => flag.row_index !== null && columnNames.has(flag.column));
 
   const statusMeta = describeCleaningStatus(cleaningStatus, detailedStatus, needsReviewCount);
   const cleanDomain = formatUserDomainLabel(overview.domain);
@@ -260,6 +269,7 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
   const selectedColObj = selectedColumn
     ? columnDisposition.find((c) => c.column === selectedColumn) ?? columnDisposition[0] ?? null
     : columnDisposition[0] ?? null;
+  const selectedFlaggedRows = new Set(cellFlags.filter((f) => f.column === selectedColObj?.column).map((f) => f.row_index)).size;
 
   const missingResolvedCount = Math.max(0, beforeQ.missing_cells - remainingMissing);
   const missingReductionPct =
@@ -274,7 +284,7 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
       icon: CheckCircle2,
       metric:
         valuesCorrected > 0
-          ? `${valuesCorrected.toLocaleString()} ${valuesCorrected === 1 ? "value" : "values"}`
+          ? `${valuesCorrected.toLocaleString()} ${valuesCorrected === 1 ? "fix" : "fixes"}`
           : `${exactDupsRemoved.toLocaleString()} ${exactDupsRemoved === 1 ? "row" : "rows"}`,
       subMetric:
         exactDupsRemoved > 0 && valuesCorrected > 0
@@ -282,15 +292,15 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           : `${summary.transformations_count} ${summary.transformations_count === 1 ? "step" : "steps"} applied`,
       desc:
         exactDupsRemoved > 0 && valuesCorrected > 0
-          ? `Removed ${exactDupsRemoved.toLocaleString()} duplicate ${exactDupsRemoved === 1 ? "row" : "rows"} and fixed ${valuesCorrected.toLocaleString()} ${valuesCorrected === 1 ? "cell" : "cells"}.`
+          ? "Includes duplicate removal and value corrections across steps. A cell can change more than once."
           : exactDupsRemoved > 0
           ? `Removed ${exactDupsRemoved.toLocaleString()} exact duplicate ${exactDupsRemoved === 1 ? "row" : "rows"}.`
           : valuesCorrected > 0
-          ? `Fixed ${valuesCorrected.toLocaleString()} formatting or type ${valuesCorrected === 1 ? "cell" : "cells"}.`
-          : "All existing values were already formatted cleanly.",
+          ? "Counts value corrections across steps. A cell can change more than once."
+          : "No value corrections or exact duplicate removals recorded.",
       actionLabel: "View modified rows",
       filterMode: "changed" as const,
-      enabled: valuesCorrected > 0 || exactDupsRemoved > 0,
+      enabled: valuesCorrected > 0,
     },
     {
       key: "estimated",
@@ -304,7 +314,7 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           ? `Filled ${valuesEstimated.toLocaleString()} blank ${valuesEstimated === 1 ? "cell" : "cells"} (${
               estimationMethods.join(", ") || "statistical"
             }) and marked as estimates.`
-          : "All populated values come directly from your file.",
+          : "No cells are currently marked as estimates.",
       actionLabel: "Inspect estimated cells",
       filterMode: "imputed" as const,
       enabled: valuesEstimated > 0,
@@ -313,7 +323,7 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
       key: "review",
       title: "Flagged Items",
       icon: AlertTriangle,
-      metric: `${(issuesFlagged + remainingDups).toLocaleString()} ${issuesFlagged + remainingDups === 1 ? "item" : "items"}`,
+      metric: `${issuesFlagged.toLocaleString()} ${issuesFlagged === 1 ? "item" : "items"}`,
       subMetric:
         needsReviewCount > 0 && issuesFlagged > needsReviewCount
           ? `${needsReviewCount.toLocaleString()} to check · ${(issuesFlagged - needsReviewCount).toLocaleString()} kept safe`
@@ -321,12 +331,12 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
           ? `${outlierFlagCount.toLocaleString()} ${outlierFlagCount === 1 ? "outlier" : "outliers"} · ${otherFlagCount.toLocaleString()} other`
           : "No items flagged",
       desc:
-        issuesFlagged > 0 || remainingDups > 0
-          ? "Kept untouched and highlighted for you to review."
-          : "No warnings or unusual values found.",
+        issuesFlagged > 0
+          ? "Review cell and column warnings under Flagged Records."
+          : "No active flags remain.",
       actionLabel: "Review flagged rows",
       filterMode: "flagged" as const,
-      enabled: issuesFlagged > 0,
+      enabled: cellFlags.length > 0,
     },
     {
       key: "missing",
@@ -847,7 +857,7 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
                       Select in Spreadsheet
                       <ArrowRight size={14} />
                     </button>
-                    {selectedColObj.flagged_count > 0 && (
+                    {selectedFlaggedRows > 0 && (
                       <button
                         type="button"
                         className="dj-btn"
@@ -856,7 +866,7 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
                         }
                         style={{ minHeight: 34, padding: "6px 13px", fontSize: "0.82rem" }}
                       >
-                        Filter Flagged ({selectedColObj.flagged_count.toLocaleString()})
+                        Filter Flagged ({selectedFlaggedRows.toLocaleString()})
                       </button>
                     )}
                   </div>
@@ -945,17 +955,19 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
 
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <a
-              href={api.recipeUrl(summary.session_id, overview.active_sheet)}
+              href={mutationBusy ? undefined : api.recipeUrl(summary.session_id, overview.active_sheet)}
+              aria-disabled={mutationBusy}
               download
               className="dj-btn"
               style={{ minHeight: 32, padding: "5px 11px", fontSize: "0.8rem" }}
-              title="Save cleaning rules as JSON to reuse on matching columns in future files"
+              title="Save reusable cleaning steps for matching source columns. Manual edits and dismissals stay in this session."
             >
               <Sparkles size={13} color="var(--indigo-900)" />
               Export Rules (.json)
             </a>
             <a
-              href={api.reportUrl(summary.session_id, "md", overview.active_sheet)}
+              href={mutationBusy ? undefined : api.reportUrl(summary.session_id, "md", overview.active_sheet)}
+              aria-disabled={mutationBusy}
               download
               className="dj-btn"
               style={{ minHeight: 32, padding: "5px 11px", fontSize: "0.8rem" }}
@@ -965,7 +977,8 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
               Proof Report (.md)
             </a>
             <a
-              href={api.reportUrl(summary.session_id, "json", overview.active_sheet)}
+              href={mutationBusy ? undefined : api.reportUrl(summary.session_id, "json", overview.active_sheet)}
+              aria-disabled={mutationBusy}
               download
               className="dj-btn"
               style={{ minHeight: 32, padding: "5px 10px", fontSize: "0.8rem", fontFamily: "var(--font-mono)" }}
@@ -1103,8 +1116,8 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
                   }}
                 >
                   <span>
-                    <strong style={{ color: "var(--ink-primary)" }}>Safe to export:</strong>{" "}
-                    Flagged cells were kept untouched so you can inspect them yourself.
+                    {cleaningStatus === "action_needed" && <strong>Check blockers before exporting. </strong>}
+                    Dismissing a flag removes the note and leaves the value unchanged.
                   </span>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     {(["needs_review", "kept_as_is", "protected_skip"] as FlagCategory[]).map((cat) => {
@@ -1190,21 +1203,18 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
                                   </div>
                                 )}
                               </div>
-                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0, flexWrap: "wrap" }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, maxWidth: "100%", flexWrap: "wrap" }}>
                                 <span className={`dj-badge ${meta.badgeClass}`} style={{ fontFamily: "var(--font-mono)" }}>
                                   {fl.issue_type}
                                 </span>
-                                {onNavigateGrid && fl.row_index !== null && (
+                                {onNavigateGrid && fl.row_index !== null && columnNames.has(fl.column) && (
                                   <button
                                     type="button"
                                     className="dj-btn"
+                                    disabled={mutationBusy}
                                     onClick={() => {
-                                      const targetCol =
-                                        fl.column === "*"
-                                          ? undefined
-                                          : fl.column.split(",")[0].trim();
-                                      onNavigateGrid("flagged", {
-                                        column: targetCol,
+                                      onNavigateGrid("all", {
+                                        column: fl.column,
                                         row: fl.row_index ?? undefined,
                                       });
                                     }}
@@ -1254,7 +1264,7 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
             style={{
               padding: 20,
               display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))",
+              gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 290px), 1fr))",
               gap: 22,
             }}
           >
@@ -1339,9 +1349,9 @@ export const QualityDashboard: React.FC<QualityDashboardProps> = ({
                   {telemetry.provider_attempts.length > 0 && (
                     <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, color: "var(--ink-secondary)" }}>
                       <span style={{ fontSize: "0.82rem", fontWeight: 600 }}>Provider Route:</span>
-                      {telemetry.provider_attempts.map((attempt) => (
+                      {telemetry.provider_attempts.map((attempt, index) => (
                         <span
-                          key={attempt}
+                          key={`${index}-${attempt}`}
                           className={`dj-badge ${attempt.endsWith(":success") ? "dj-badge-slate" : "dj-badge-neutral"}`}
                           style={{ fontFamily: "var(--font-mono)" }}
                         >

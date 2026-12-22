@@ -33,7 +33,7 @@ const TIMELINE = [
   {
     step: "03",
     title: "Review & Export",
-    desc: "Check every fix, estimate, and warning in the grid before downloading CSV or Excel.",
+    desc: "Review fixes, estimates, and warnings before downloading CSV, XLSX, Parquet, or JSON.",
   },
 ];
 
@@ -51,11 +51,16 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const [workbookSheets, setWorkbookSheets] = useState<WorksheetInfo[]>([]);
   const [selectedSheets, setSelectedSheets] = useState<string[]>([]);
 
-  const handleFile = async (file: File | undefined) => {
+  const handleFile = async (file: File | undefined, rules = recipeFile) => {
     if (!file) return;
     setError(null);
     setUploading(true);
     try {
+      const maxMB = health?.max_upload_mb ?? health?.max_file_size_mb;
+      if (!file.size) throw new Error("Uploaded file is empty.");
+      if (maxMB && file.size > maxMB * 1024 * 1024) {
+        throw new Error(`File size exceeds the ${maxMB} MB limit.`);
+      }
       if (file.name.toLowerCase().endsWith(".xlsx")) {
         const info = await api.inspectWorkbook(file);
         if (info.is_xlsx && info.sheets.length > 1) {
@@ -67,12 +72,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           setSelectedSheets(
             defaultChecked.length > 0 ? defaultChecked : [info.sheets[0].sheet_name]
           );
-          if (inputRef.current) inputRef.current.value = "";
-          setUploading(false);
           return;
         }
       }
-      await onUploadStart(file, { recipeFile });
+      await onUploadStart(file, { recipeFile: rules });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Upload failed.");
     } finally {
@@ -104,10 +107,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   const handleSample = async () => {
     setError(null);
+    setRecipeFile(null);
     setUploading(true);
     try {
       const file = await api.getRandomSample();
-      await handleFile(file);
+      await handleFile(file, null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load sample dataset.");
       setUploading(false);
@@ -223,7 +227,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           onDrop={(e) => {
             e.preventDefault();
             setDragging(false);
-            handleFile(e.dataTransfer.files?.[0]);
+            if (!uploading && !pendingXlsxFile) void handleFile(e.dataTransfer.files?.[0]);
           }}
         >
           {/* Corner reticles */}
@@ -283,7 +287,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             type="file"
             accept=".csv,.xlsx"
             style={{ display: "none" }}
-            onChange={(e) => handleFile(e.target.files?.[0])}
+            onChange={(e) => {
+              void handleFile(e.target.files?.[0]);
+              e.target.value = "";
+            }}
           />
 
           <div
@@ -327,7 +334,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             style={{ display: "none" }}
             onChange={(e) => {
               const f = e.target.files?.[0];
-              if (f) setRecipeFile(f);
+              if (f) {
+                setError(null);
+                setRecipeFile(f);
+              }
               e.target.value = "";
             }}
           />
@@ -348,6 +358,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               disabled={uploading}
               className="dj-btn"
               onClick={handleSample}
+              title="Start a fresh sample without attached cleaning rules"
               style={{ width: "100%", padding: "10px 16px", fontSize: "0.88rem", containerType: "inline-size" }}
             >
               <Shuffle size={15} color="var(--slate-700)" style={{ flexShrink: 0 }} />
@@ -379,7 +390,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 </span>
                 <button
                   type="button"
-                  onClick={() => setRecipeFile(null)}
+                  disabled={uploading}
+                  onClick={() => { setRecipeFile(null); setError(null); }}
                   aria-label="Remove cleaning rules"
                   style={{ border: "none", background: "transparent", color: "var(--ink-secondary)", cursor: "pointer", padding: 2, display: "inline-flex" }}
                 >
@@ -408,6 +420,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
           {error && (
             <div
+              role="alert"
               className="dj-badge-attention"
               style={{
                 marginTop: 18,
@@ -461,6 +474,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             style={{
               width: "100%",
               maxWidth: 560,
+              maxHeight: "100%",
+              overflowY: "auto",
+              overflowWrap: "anywhere",
               padding: "22px 24px",
               display: "flex",
               flexDirection: "column",
@@ -487,15 +503,16 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                   setWorkbookSheets([]);
                 }}
                 aria-label="Close worksheet picker"
+                disabled={uploading}
                 style={{ border: "none", background: "transparent", color: "var(--ink-secondary)", cursor: "pointer", padding: 4 }}
               >
                 <X size={18} />
               </button>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
               <span style={{ fontSize: "0.82rem", color: "var(--ink-secondary)" }}>
-                Untouched tabs remain preserved on export.
+                Unselected tabs are preserved in XLSX exports.
               </span>
               <div style={{ display: "flex", gap: 8 }}>
                 <button
@@ -503,6 +520,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                   className="dj-btn"
                   style={{ minHeight: 28, padding: "3px 10px", fontSize: "0.78rem" }}
                   onClick={() => setSelectedSheets(workbookSheets.map((s) => s.sheet_name))}
+                  disabled={uploading}
                 >
                   Select All
                 </button>
@@ -514,6 +532,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     const rec = workbookSheets.filter((s) => s.is_recommended).map((s) => s.sheet_name);
                     setSelectedSheets(rec.length > 0 ? rec : [workbookSheets[0].sheet_name]);
                   }}
+                  disabled={uploading}
                 >
                   Recommended
                 </button>
@@ -540,12 +559,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     <input
                       type="checkbox"
                       checked={checked}
+                      disabled={uploading}
                       onChange={() => toggleSheet(ws.sheet_name)}
                       style={{ marginTop: 3, accentColor: "var(--indigo-900)", width: 15, height: 15, cursor: "pointer" }}
                     />
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                           <span style={{ fontWeight: 700, fontSize: "0.92rem", color: "var(--ink-primary)" }}>
                             {ws.sheet_name}
                           </span>
@@ -580,10 +600,11 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               })}
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10, paddingTop: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10, paddingTop: 6, flexWrap: "wrap" }}>
               <button
                 type="button"
                 className="dj-btn"
+                disabled={uploading}
                 onClick={() => {
                   setPendingXlsxFile(null);
                   setWorkbookSheets([]);
